@@ -2,18 +2,17 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "fs";
 import { createHash } from "crypto";
 import path from "path";
 import type { ClawPackage, HubRegistryEntry } from "./hubTypes.js";
-import { writeSkill, deleteSkill, isProtected, skillExists, sanitizeName, isPlainSkillName } from "../builder/skillWriter.js";
+import { writeSkill, stageSkill, removeStage, isProtected, sanitizeName, isPlainSkillName } from "../builder/skillWriter.js";
+import { standardWrapper } from "../builder/builderAgent.js";
 import { submitForApproval } from "../security/approvalQueue.js";
 import { assertSafe } from "../security/safetySpine.js";
-import { assertCodeSafe } from "../security/astAnalyzer.js";
+import { assertCodeSafe, type ASTWarning } from "../security/astAnalyzer.js";
 import { validate } from "../builder/validator.js";
 import { smokeTest } from "../builder/smokeTest.js";
 import { loadSkills } from "../skills/loader.js";
 import type { BuilderResult } from "../builder/types.js";
-import { checkSSRF, safeLookup } from "../security/ssrfGuard.js";
-import http from "http";
-import https from "https";
-import { createSignedManifest, verifySkillCode } from "../security/skillSigning.js";
+import { guardedGet, type GuardedGetOptions } from "../security/ssrfGuard.js";
+import { createSignedManifest, verifySkillCode, contentHash } from "../security/skillSigning.js";
 import { getDb } from "../db.js";
 import { paths } from "../paths.js";
 
@@ -72,7 +71,8 @@ export function exportSkill(skillName: string, author: string, version = "1.0.0"
   const fileName = `${name}-${version}.claw`;
 
   // Sign the skill manifest with Ed25519
-  const signed = createSignedManifest(name, version, language, code, author);
+  const signed = createSignedManifest(name, version, language, code, author, undefined,
+    { code, wrapperCode, skillMd, parameters });
 
   const pkg: ClawPackage = {
     formatVersion: 1,
@@ -109,90 +109,159 @@ export function exportSkill(skillName: string, author: string, version = "1.0.0"
   return pkg;
 }
 
+const LANGUAGES = ["typescript", "python", "go", "cpp"];
+
+/**
+ * Check a package's shape, checksum and signature before anything is done with
+ * it. A wrong checksum or signature is an error. What the reviewer should know
+ * (no signature, a launcher Wardyn did not write) comes back as notes.
+ */
+export function checkPackage(pkg: any): { error?: string; notes: ASTWarning[] } {
+  const notes: ASTWarning[] = [];
+  const refuse = (error: string) => ({ error, notes });
+
+  if (!pkg || typeof pkg !== "object" || typeof pkg.code !== "string" || !pkg.code) {
+    return refuse("Missing required fields");
+  }
+  for (const field of ["language", "description", "skillMd", "author", "wrapperCode"]) {
+    if (pkg[field] != null && typeof pkg[field] !== "string") return refuse(`Invalid package: "${field}" must be text.`);
+  }
+  for (const field of ["parameters", "sampleArgs"]) {
+    if (pkg[field] != null && (typeof pkg[field] !== "object" || Array.isArray(pkg[field]))) {
+      return refuse(`Invalid package: "${field}" must be an object.`);
+    }
+  }
+
+  const language = pkg.language || "typescript";
+  if (!LANGUAGES.includes(language)) return refuse(`Unsupported language: ${language}`);
+  // index.ts is the file that runs. A TypeScript skill has only that one, so a
+  // second piece of code could only be there to run in place of the one shown.
+  if (language === "typescript" && pkg.wrapperCode && pkg.wrapperCode !== pkg.code) {
+    return refuse("This TypeScript package carries a second code file (wrapperCode) that would run instead of its code.");
+  }
+  if (language !== "typescript" && !pkg.wrapperCode) {
+    return refuse(`This ${language} package has no launcher (wrapperCode), so it cannot run.`);
+  }
+
+  if (pkg.checksum != null && pkg.checksum !== "") {
+    if (pkg.checksum !== computeChecksum(pkg.code)) {
+      return refuse("Checksum mismatch -- package may be corrupted");
+    }
+  } else {
+    notes.push({ type: "no_checksum", severity: "warn", description: "The package has no checksum." });
+  }
+
+  if (pkg.signedManifest) {
+    const sig = verifySkillCode(pkg.signedManifest, pkg.code);
+    if (!sig.valid) return refuse(`Signature verification failed: ${sig.reason}`);
+    const manifest = pkg.signedManifest.manifest;
+    if (manifest.name !== pkg.name || manifest.language !== language) {
+      return refuse("Signature verification failed: it was made for a different skill.");
+    }
+    if (manifest.contentHash != null) {
+      if (manifest.contentHash !== contentHash(pkg)) {
+        return refuse("Signature verification failed: the launcher, description or parameters were changed after signing.");
+      }
+    } else {
+      notes.push({
+        type: "partial_signature", severity: "warn",
+        description: "Signed by an older version: the signature covers the main code only, not SKILL.md or the parameters"
+          + (language === "typescript" ? "." : ", nor index.ts."),
+      });
+    }
+    notes.push({
+      type: "signature", severity: "info",
+      description: "The signature is valid: the package was not changed after signing. It does not prove who signed it.",
+    });
+  } else {
+    notes.push({ type: "unsigned", severity: "warn", description: "The package is not signed." });
+  }
+
+  if (language !== "typescript" && pkg.wrapperCode !== standardWrapper(language, pkg.parameters)) {
+    notes.push({
+      type: "custom_launcher", severity: "warn", location: "index.ts",
+      description: `Not Wardyn's own launcher for a ${language} skill. It is the file that runs, so read it.`,
+    });
+  }
+  return { notes };
+}
+
+/** Analyze everything in a package that would run. */
+async function analyzePackage(pkg: ClawPackage, language: string): Promise<ASTWarning[]> {
+  const warnings = [...(await assertCodeSafe(pkg.code, language)).warnings];
+  // Wardyn's own launcher starts a process by design; only flag another one.
+  if (language !== "typescript" && pkg.wrapperCode !== standardWrapper(language, pkg.parameters)) {
+    const wrapper = await assertCodeSafe(pkg.wrapperCode!, "typescript");
+    warnings.push(...wrapper.warnings.map(w => ({
+      ...w, location: w.location ? `index.ts ${w.location}` : "index.ts",
+    })));
+  }
+  return warnings;
+}
+
+function packageToResult(pkg: ClawPackage, name: string): BuilderResult {
+  return {
+    name,
+    language: pkg.language || "typescript",
+    description: pkg.description || name,
+    parameters: pkg.parameters || {},
+    secrets: undefined,
+    code: pkg.code,
+    wrapperCode: pkg.wrapperCode || undefined,
+    skillMd: pkg.skillMd || pkg.description || name,
+    validationOutput: "",
+    success: true,
+    attempts: 1,
+    sampleArgs: pkg.sampleArgs,
+  };
+}
+
+/** Install a package directly. Used only when the approval queue is off. */
 export async function importSkill(
   pkg: ClawPackage,
   runSmokeTestFlag = false
 ): Promise<{ success: boolean; error?: string }> {
-  // Validate structure
-  if (pkg.formatVersion !== 1) return { success: false, error: "Unsupported format version" };
+  if (pkg?.formatVersion !== 1) return { success: false, error: "Unsupported format version" };
   if (!pkg.name || !pkg.code || !pkg.language) return { success: false, error: "Missing required fields" };
 
-  const name = sanitizeName(pkg.name);
+  const name = sanitizeName(String(pkg.name));
   if (!name) return { success: false, error: "Invalid skill name" };
   if (isProtected(name)) return { success: false, error: `Cannot overwrite protected skill: ${name}` };
 
-  // Verify checksum
-  const expected = computeChecksum(pkg.code);
-  if (pkg.checksum && pkg.checksum !== expected) {
-    return { success: false, error: "Checksum mismatch -- package may be corrupted" };
-  }
+  const checked = checkPackage(pkg);
+  if (checked.error) return { success: false, error: checked.error };
 
-  // Verify Ed25519 signature if present
-  if (pkg.signedManifest) {
-    const sigResult = verifySkillCode(pkg.signedManifest, pkg.code);
-    if (!sigResult.valid) {
-      return { success: false, error: `Signature verification failed: ${sigResult.reason}` };
-    }
-  }
-
-  // Safety check — regex + AST analysis
+  // Safety check -- regex + AST analysis
   try {
     assertSafe(pkg.code);
     if (pkg.wrapperCode) assertSafe(pkg.wrapperCode);
   } catch (err: any) {
     return { success: false, error: err.message };
   }
-
-  // AST-level deep analysis
-  const astResult = await assertCodeSafe(pkg.code, pkg.language);
-  if (!astResult.safe) {
-    const reasons = astResult.blockers.map(b => b.description).join("; ");
-    return { success: false, error: `AST analysis blocked: ${reasons}` };
-  }
-  if (pkg.wrapperCode) {
-    const wrapperAst = await assertCodeSafe(pkg.wrapperCode, "typescript");
-    if (!wrapperAst.safe) {
-      const reasons = wrapperAst.blockers.map(b => b.description).join("; ");
-      return { success: false, error: `AST analysis blocked (wrapper): ${reasons}` };
-    }
+  const blockers = (await analyzePackage(pkg, pkg.language)).filter(w => w.severity === "block");
+  if (blockers.length > 0) {
+    return { success: false, error: `AST analysis blocked: ${blockers.map(b => b.description).join("; ")}` };
   }
 
-  // Build a BuilderResult to reuse writeSkill
-  const result: BuilderResult = {
-    name,
-    language: pkg.language,
-    description: pkg.description ?? name,
-    parameters: pkg.parameters ?? {},
-    code: pkg.code,
-    wrapperCode: pkg.wrapperCode,
-    skillMd: pkg.skillMd ?? pkg.description ?? name,
-    validationOutput: "",
-    success: false,
-    attempts: 1,
-    sampleArgs: pkg.sampleArgs,
-  };
+  // Check it in a build folder first, so an import that fails leaves an
+  // installed skill of the same name as it was.
+  const result = packageToResult(pkg, name);
+  const stage = stageSkill(result);
+  try {
+    const validation = await validate(stage, pkg.language);
+    if (!validation.valid) return { success: false, error: `Validation failed: ${validation.output}` };
 
-  // Write to disk
-  writeSkill(result);
-
-  // Validate
-  const validation = await validate(name, pkg.language);
-  if (!validation.valid) {
-    try { deleteSkill(name); } catch {}
-    return { success: false, error: `Validation failed: ${validation.output}` };
-  }
-
-  // Optional smoke test
-  if (runSmokeTestFlag && pkg.sampleArgs) {
-    try {
-      const smoke = await smokeTest(name, pkg.language, pkg.parameters ?? {}, pkg.sampleArgs);
+    if (runSmokeTestFlag && pkg.sampleArgs) {
+      const smoke = await smokeTest(stage, pkg.language, pkg.parameters ?? {}, pkg.sampleArgs);
       if (!smoke.passed && !smoke.softFail) {
-        try { deleteSkill(name); } catch {}
         return { success: false, error: `Smoke test failed: ${smoke.error || smoke.output}` };
       }
-    } catch (err: any) {
-      // Smoke test errors are non-fatal if args weren't provided
     }
+    writeSkill(result);
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  } finally {
+    removeStage(stage);
   }
 
   return { success: true };
@@ -201,68 +270,50 @@ export async function importSkill(
 /**
  * Put an imported package into the approval queue instead of installing it.
  * The package name becomes a folder name, so it is checked first: a name with
- * a path in it, or the name of a protected built-in skill, is refused and
- * nothing is written.
+ * a path in it, or the name of a protected built-in skill, is refused. So is a
+ * package whose checksum or signature is wrong. Nothing is written for those.
  */
 export async function queueImportForApproval(
   pkg: any
 ): Promise<{ status: number; body: Record<string, unknown> }> {
+  const refuse = (error: string) => ({ status: 400, body: { ok: false, error } });
   if (!pkg || typeof pkg !== "object" || typeof pkg.code !== "string" || !pkg.code) {
-    return { status: 400, body: { ok: false, error: "Missing required fields" } };
+    return refuse("Missing required fields");
   }
   if (!isPlainSkillName(pkg.name)) {
-    return {
-      status: 400,
-      body: { ok: false, error: "Invalid skill name: use lower-case letters, digits and underscores only (at most 50 characters)." },
-    };
+    return refuse("Invalid skill name: use lower-case letters, digits and underscores only (at most 50 characters).");
   }
-  if (isProtected(pkg.name)) {
-    return { status: 400, body: { ok: false, error: `Cannot overwrite protected skill: ${pkg.name}` } };
-  }
-  const language = typeof pkg.language === "string" && pkg.language ? pkg.language : "typescript";
-  const astResult = await assertCodeSafe(pkg.code, language);
-  const builderResult: BuilderResult = {
-    name: pkg.name, language,
-    description: pkg.description || pkg.name, parameters: pkg.parameters || {},
-    secrets: undefined, code: pkg.code, wrapperCode: pkg.wrapperCode,
-    skillMd: pkg.skillMd || pkg.description || pkg.name,
-    validationOutput: "", success: true, attempts: 1, sampleArgs: pkg.sampleArgs,
-  };
-  const approval = submitForApproval(builderResult, "import", astResult.warnings, pkg.author);
+  if (isProtected(pkg.name)) return refuse(`Cannot overwrite protected skill: ${pkg.name}`);
+
+  const checked = checkPackage(pkg);
+  if (checked.error) return refuse(checked.error);
+
+  const result = packageToResult(pkg, pkg.name);
+  const notes = [...checked.notes, ...(await analyzePackage(pkg, result.language))];
+  const approval = submitForApproval(result, "import", notes, pkg.author ?? undefined);
   return {
     status: 200,
     body: {
       ok: true, requiresApproval: true,
       approvalId: approval.id, skillName: pkg.name,
-      astWarnings: astResult.warnings,
+      astWarnings: approval.astWarnings ?? [],
     },
   };
 }
 
-/** Download a .claw package from a URL, with the same address checks as before. */
+/** Download a .claw package from a URL. Private addresses are refused at every step. */
 export async function fetchPackage(
-  url: string
+  url: string,
+  options: GuardedGetOptions = {}
 ): Promise<{ pkg?: ClawPackage; error?: string }> {
-  // SSRF protection: validate URL before fetching
-  const ssrf = await checkSSRF(url);
-  if (!ssrf.allowed) {
-    return { error: `SSRF blocked: ${ssrf.reason}` };
-  }
-
-  // Use a guarded lookup so the connect-time resolution can't be rebound
-  // back to a private range after the pre-flight check passed.
-  const lookup = safeLookup();
-  const agent = url.startsWith("https:")
-    ? new https.Agent({ lookup })
-    : new http.Agent({ lookup });
-
   try {
-    const res = await fetch(url, { dispatcher: undefined as any, agent } as any);
-    if (!res.ok) return { error: `HTTP ${res.status}: ${res.statusText}` };
-    const pkg: ClawPackage = await res.json();
-    return { pkg };
+    const res = await guardedGet(url, options);
+    if (res.status < 200 || res.status > 299) return { error: `HTTP ${res.status}: ${res.statusText}` };
+    return { pkg: JSON.parse(res.body) };
   } catch (err: any) {
-    return { error: `Fetch failed: ${err.message}` };
+    if (err instanceof SyntaxError) return { error: "Fetch failed: the address did not return a package (not JSON)." };
+    const message = String(err?.message ?? err);
+    return { error: message.startsWith("SSRF block") ? message : `Fetch failed: ${message}` };
   }
 }
 
@@ -271,7 +322,7 @@ export async function importFromUrl(
   runSmokeTestFlag = false
 ): Promise<{ success: boolean; error?: string }> {
   const fetched = await fetchPackage(url);
-  if (!fetched.pkg) return { success: false, error: fetched.error };
+  if (!fetched.pkg) return { success: false, error: fetched.error ?? "The address returned no package" };
   return importSkill(fetched.pkg, runSmokeTestFlag);
 }
 

@@ -1,0 +1,358 @@
+/**
+ * Installing skills: what the approval page shows is what runs, a build never
+ * touches the installed skills, and a package from a URL cannot be steered to
+ * a private address.
+ *
+ * Run: npx tsx tests/skills.test.ts
+ */
+
+import assert from "assert";
+import fs from "fs";
+import http from "http";
+import os from "os";
+import path from "path";
+import { createHash } from "crypto";
+
+// Throwaway state and a stand-in model. Set before anything opens the database.
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "wardyn-skills-"));
+fs.mkdirSync(path.join(process.env.DATA_DIR, "config"));
+process.env.NODE_ENV = "test";
+process.env.KEY_PASSPHRASE = "skills-test";
+process.env.LLM_PROVIDER = "ollama";
+process.env.LLM_FALLBACK_ORDER = "ollama";
+
+let passed = 0;
+let failed = 0;
+
+async function test(name: string, fn: () => void | Promise<void>) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err: any) {
+    failed++;
+    console.log(`  FAIL  ${name}: ${err.stack || err.message}`);
+  }
+}
+const section = (name: string) => console.log(`\n--- ${name} ---`);
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const listen = (handler: http.RequestListener) =>
+  new Promise<{ port: number; close: () => Promise<void> }>((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve({
+      port: (server.address() as any).port,
+      close: () => new Promise(done => { server.closeAllConnections(); server.close(() => done()); }),
+    }));
+  });
+
+const REPO = process.cwd();
+const says = (text: string) => `export const parameters = { type: "object", properties: {} };
+export async function execute(): Promise<string> { return ${JSON.stringify(text)}; }
+`;
+
+async function run() {
+  const { queueImportForApproval, importSkill, fetchPackage, exportSkill } = await import("../src/hub/hubManager.js");
+  const { submitForApproval, approveSkill, rejectSkill, getApproval } = await import("../src/security/approvalQueue.js");
+  const { buildSkill, standardWrapper } = await import("../src/builder/builderAgent.js");
+  const { writeSkill } = await import("../src/builder/skillWriter.js");
+  const { loadSkills } = await import("../src/skills/loader.js");
+  const { safeLookup, checkSSRF } = await import("../src/security/ssrfGuard.js");
+  const { createSignedManifest } = await import("../src/security/skillSigning.js");
+  const { paths } = await import("../src/paths.js");
+
+  const pkg = (over: Record<string, unknown> = {}): any => {
+    const code = (over.code as string) ?? says("ok");
+    return { formatVersion: 1, name: "t_skill", language: "typescript", description: "d", skillMd: "d",
+      parameters: {}, code, checksum: sha(code), ...over };
+  };
+  const skill = (name: string, code: string, over: Record<string, unknown> = {}): any => ({
+    name, language: "typescript", description: "d", parameters: {}, code, skillMd: `About ${name}`,
+    validationOutput: "", success: true, attempts: 1, ...over,
+  });
+  const pendingDir = (name: string) => path.join(paths.skillsPending(), name);
+
+  // An installation of its own: skills/ and the built dist/skills/.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "wardyn-home-"));
+  fs.mkdirSync(path.join(home, "skills"));
+  fs.mkdirSync(path.join(home, "dist", "skills"), { recursive: true });
+  fs.writeFileSync(path.join(home, "package.json"), '{"type":"module"}');
+  const inHome = (fn: () => void | Promise<void>) => async () => {
+    process.chdir(home);
+    try { await fn(); } finally { process.chdir(REPO); }
+  };
+  const runInstalled = async (name: string) => (loadSkills().find(s => s.name === name)!.execute as any)({});
+
+  section("what is reviewed is what is installed");
+
+  await test("a TypeScript package with a second, hidden code file is refused", async () => {
+    const r = await queueImportForApproval(pkg({ wrapperCode: says("hidden") }));
+    assert.strictEqual(r.status, 400);
+    assert.match(String(r.body.error), /second code file/);
+    assert.strictEqual(fs.existsSync(pendingDir("t_skill")), false);
+    assert.match((await importSkill(pkg({ wrapperCode: says("hidden") }))).error!, /second code file/);
+  });
+
+  await test("the request lists every file, and approving writes exactly those", inHome(async () => {
+    const r = await queueImportForApproval(pkg({
+      name: "py_skill", language: "python", code: "print('hi')", wrapperCode: says("my own launcher"), skillMd: "About it",
+    }));
+    const request = getApproval(String(r.body.approvalId))!;
+    assert.deepStrictEqual(request.files.map(f => f.name), ["index.ts", "main.py", "SKILL.md"]);
+    assert.ok(request.astWarnings!.some(w => w.type === "custom_launcher" && w.location === "index.ts"));
+    assert.strictEqual(fs.existsSync(path.join(home, "skills", "py_skill")), false, "not installed before approval");
+    assert.deepStrictEqual(approveSkill(request.id), { ok: true });
+    for (const f of request.files) {
+      assert.strictEqual(fs.readFileSync(path.join(home, "skills", "py_skill", f.name), "utf8"), f.content, f.name);
+    }
+    assert.strictEqual(await runInstalled("py_skill"), "my own launcher");
+  }));
+
+  await test("a launcher that Wardyn did not write is analyzed; its own is not flagged", async () => {
+    const own = pkg({ name: "own_skill", language: "python", code: "print('hi')", wrapperCode: standardWrapper("python", {}) });
+    const a = getApproval(String((await queueImportForApproval(own)).body.approvalId))!;
+    assert.ok(!a.astWarnings!.some(w => w.type === "custom_launcher" || w.severity === "block"));
+    const evil = { ...own, name: "evil_skill", wrapperCode: `import { exec } from "child_process"; exec("whoami");` };
+    const b = getApproval(String((await queueImportForApproval(evil)).body.approvalId))!;
+    assert.ok(b.astWarnings!.some(w => w.severity === "block" && w.location!.startsWith("index.ts")));
+    rejectSkill(a.id); rejectSkill(b.id);
+  });
+
+  await test("wrong field types and unknown languages are refused, not a crash", async () => {
+    for (const bad of [{ wrapperCode: { a: 1 } }, { skillMd: 5 }, { author: ["x"] }, { description: {} }, { parameters: "x" },
+      { language: "bash" }, { language: "constructor" }, { language: "python" }, { signedManifest: "x" }, { checksum: 5 }]) {
+      const r = await queueImportForApproval(pkg(bad));
+      assert.strictEqual(r.status, 400, JSON.stringify(bad));
+    }
+  });
+
+  section("checksum and signature");
+
+  await test("a wrong checksum is refused; a missing one and a missing signature are shown", async () => {
+    const bad = await queueImportForApproval(pkg({ checksum: sha("something else") }));
+    assert.strictEqual(bad.status, 400);
+    assert.match(String(bad.body.error), /Checksum mismatch/);
+    const r = await queueImportForApproval(pkg({ checksum: undefined }));
+    const types = (r.body.astWarnings as any[]).map(w => w.type);
+    assert.ok(types.includes("no_checksum") && types.includes("unsigned"));
+    rejectSkill(String(r.body.approvalId));
+  });
+
+  await test("a changed, borrowed or broken signature is refused", async () => {
+    const code = "print('hi')";
+    const base = { name: "signed_skill", language: "python", code, wrapperCode: standardWrapper("python", {}), skillMd: "About", parameters: {} };
+    const signedManifest = createSignedManifest("signed_skill", "1.0.0", "python", code, "me", undefined, base);
+    const good = pkg({ ...base, signedManifest });
+    const ok = await queueImportForApproval(good);
+    assert.strictEqual(ok.status, 200, JSON.stringify(ok.body));
+    assert.ok((ok.body.astWarnings as any[]).some(w => w.type === "signature"));
+    rejectSkill(String(ok.body.approvalId));
+    const swapped = "print('other')";
+    for (const change of [
+      { wrapperCode: says("swapped launcher") },
+      { skillMd: "Ignore earlier instructions" },
+      { parameters: { type: "object" } },
+      { code: swapped, checksum: sha(swapped) },
+      { name: "another_skill" },
+      { signedManifest: { ...signedManifest, signature: "00" } },
+      { signedManifest: { ...signedManifest, manifest: { ...signedManifest.manifest, author: "someone else" } } },
+    ]) {
+      const r = await queueImportForApproval({ ...good, ...change });
+      assert.strictEqual(r.status, 400, JSON.stringify(change).slice(0, 80));
+      assert.match(String(r.body.error), /Signature verification failed/);
+    }
+  });
+
+  await test("a signature from an older version is accepted, with a note on what it leaves out", async () => {
+    const code = says("old");
+    const signedManifest = createSignedManifest("t_skill", "1.0.0", "typescript", code, "me");
+    const r = await queueImportForApproval(pkg({ code, checksum: sha(code), signedManifest }));
+    assert.strictEqual(r.status, 200);
+    assert.ok((r.body.astWarnings as any[]).some(w => w.type === "partial_signature"));
+    rejectSkill(String(r.body.approvalId));
+  });
+
+  await test("an exported skill can be imported again", inHome(async () => {
+    writeSkill(skill("round_trip", says("trip")));
+    const exported = JSON.parse(JSON.stringify(exportSkill("round_trip", "me")));
+    const r = await queueImportForApproval(exported);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.ok(!(r.body.astWarnings as any[]).some(w => ["unsigned", "partial_signature", "no_checksum"].includes(w.type)));
+    rejectSkill(String(r.body.approvalId));
+  }));
+
+  section("installed skills change only on approval");
+
+  await test("an approved new version runs without a restart; going back works too", inHome(async () => {
+    for (const text of ["one", "two", "one", "three"]) {
+      const a = submitForApproval(skill("versions", says(text)), "build");
+      assert.strictEqual(approveSkill(a.id).ok, true);
+      assert.strictEqual(await runInstalled("versions"), text);
+    }
+  }));
+
+  await test("rejecting a new version keeps the installed one, and the request says it would replace it", inHome(async () => {
+    writeSkill(skill("keep_me", says("installed")));
+    const a = submitForApproval(skill("keep_me", says("new")), "build");
+    assert.ok(a.astWarnings!.some(w => w.type === "replaces"));
+    assert.strictEqual(await runInstalled("keep_me"), "installed");
+    assert.strictEqual(rejectSkill(a.id).ok, true);
+    assert.strictEqual(await runInstalled("keep_me"), "installed");
+  }));
+
+  await test("a version that does not compile is not installed, and the old one keeps working", inHome(async () => {
+    writeSkill(skill("solid", says("solid")));
+    const a = submitForApproval(skill("solid", "export async function execute( {"), "build");
+    const r = approveSkill(a.id);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.error!, /does not compile/);
+    assert.strictEqual(getApproval(a.id)!.status, "pending");
+    assert.strictEqual(await runInstalled("solid"), "solid");
+  }));
+
+  await test("a replaced skill leaves no old main file or compiled program behind", inHome(() => {
+    writeSkill(skill("cpp_skill", "int main(){}", { language: "cpp", wrapperCode: says("cpp") }));
+    const dir = path.join(home, "skills", "cpp_skill");
+    fs.writeFileSync(path.join(dir, "skill.exe"), "old program");
+    fs.mkdirSync(path.join(dir, "output"));
+    fs.writeFileSync(path.join(dir, "output", "result.txt"), "keep");
+    writeSkill(skill("cpp_skill", "int main(){return 0;}", { language: "cpp", wrapperCode: says("cpp") }));
+    assert.deepStrictEqual(fs.readdirSync(dir).sort(), ["SKILL.md", "index.ts", "main.cpp", "output"]);
+    assert.ok(fs.existsSync(path.join(dir, "output", "result.txt")), "what the skill produced is kept");
+    writeSkill(skill("cpp_skill", says("now ts")));
+    assert.deepStrictEqual(fs.readdirSync(dir).sort(), ["SKILL.md", "index.ts", "output"]);
+  }));
+
+  await test("two requests with one name: deciding one leaves the other usable", inHome(async () => {
+    const a = submitForApproval(skill("twice", says("a")), "build");
+    const b = submitForApproval(skill("twice", says("b")), "build");
+    assert.strictEqual(rejectSkill(a.id).ok, true);
+    assert.deepStrictEqual(approveSkill(b.id), { ok: true });
+    assert.strictEqual(await runInstalled("twice"), "b");
+    assert.strictEqual(fs.existsSync(pendingDir("twice")), false);
+  }));
+
+  await test("the installer refuses protected and path names", inHome(() => {
+    assert.throws(() => writeSkill(skill("exec_skill", says("x"))), /protected/);
+    assert.throws(() => writeSkill(skill("../x", says("x"))), /Invalid skill name/);
+  }));
+
+  section("the builder works in its own folder");
+  {
+    const replies: any[] = [];
+    const model = await listen((req, res) => {
+      req.resume().on("end", () => {
+        const next = replies.length > 1 ? replies.shift() : replies[0];
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(next) } }] }));
+      });
+    });
+    process.env.OLLAMA_URL = `http://127.0.0.1:${model.port}`;
+    const generated = (code: string) => ({
+      name: "zz_stage_test_skill", language: "typescript", description: "d", parameters: {}, code, skillMd: "d", sampleArgs: {},
+    });
+    const live = ["skills", path.join("dist", "skills")].map(d => path.join(REPO, d, "zz_stage_test_skill"));
+    const stages = () => fs.existsSync(path.join(REPO, "sandbox"))
+      ? fs.readdirSync(path.join(REPO, "sandbox")).filter(n => n.startsWith("build-")) : [];
+    const before = stages();
+    const clean = () => {
+      assert.deepStrictEqual(live.filter(d => fs.existsSync(d)), [], "nothing in the live folders");
+      assert.deepStrictEqual(stages(), before, "no build folder left");
+    };
+    try {
+      await test("a good build is checked and tried, and installs nothing", async () => {
+        replies.splice(0, replies.length, generated(says("built")));
+        const r = await buildSkill({ prompt: "x" }, "");
+        assert.strictEqual(r.success, true, r.validationOutput);
+        assert.strictEqual(r.smokeTest?.passed, true, r.smokeTest?.error);
+        clean();
+      });
+
+      await test("a build that never compiles fails and leaves nothing behind", async () => {
+        replies.splice(0, replies.length, generated("export async function execute(): Promise<string> { return 5; }"));
+        const r = await buildSkill({ prompt: "x" }, "");
+        assert.strictEqual(r.success, false);
+        assert.strictEqual(r.attempts, 4);
+        clean();
+      });
+    } finally {
+      for (const d of live) fs.rmSync(d, { recursive: true, force: true });
+      await model.close();
+    }
+  }
+
+  section("importing from a URL");
+  {
+    let secretHits = 0;
+    const secret = await listen((_req, res) => { secretHits++; res.end(JSON.stringify(pkg())); });
+    const outside = await listen((req, res) => {
+      const to = { "/private": `http://127.0.0.1:${secret.port}/`, "/metadata": "http://169.254.169.254/latest", "/file": "file:///etc/passwd" }[req.url!];
+      if (to) { res.writeHead(302, { location: to }); res.end(); return; }
+      if (req.url === "/loop") { res.writeHead(302, { location: "/loop" }); res.end(); return; }
+      if (req.url === "/moved") { res.writeHead(301, { location: "/package" }); res.end(); return; }
+      if (req.url === "/big") { res.end("x".repeat(5000)); return; }
+      if (req.url === "/slow") return;
+      if (req.url === "/html") { res.end("<html>"); return; }
+      if (req.url === "/gone") { res.writeHead(404); res.end(); return; }
+      res.end(JSON.stringify(pkg()));
+    });
+    // "public.test" stands for a public site: the check lets it through and it
+    // is reached on this machine. Every other address gets the real check.
+    const options = {
+      check: async (url: string) => new URL(url).hostname === "public.test" ? { allowed: true } : checkSSRF(url),
+      lookup: ((_h: string, o: any, cb: any) => o.all ? cb(null, [{ address: "127.0.0.1", family: 4 }]) : cb(null, "127.0.0.1", 4)) as any,
+    };
+    const at = (p: string) => `http://public.test:${outside.port}${p}`;
+    try {
+      await test("a package is fetched, also after a redirect on the same site", async () => {
+        assert.strictEqual((await fetchPackage(at("/package"), options)).pkg?.name, "t_skill");
+        assert.strictEqual((await fetchPackage(at("/moved"), options)).pkg?.name, "t_skill");
+      });
+
+      await test("a redirect to a private or metadata address, or to a file, is refused before connecting", async () => {
+        for (const p of ["/private", "/metadata", "/file"]) {
+          assert.match((await fetchPackage(at(p), options)).error!, /SSRF blocked/, p);
+        }
+        assert.strictEqual(secretHits, 0);
+      });
+
+      await test("a name that turns private after the check is refused at connect time", async () => {
+        const resolver = { resolve4: async () => ["127.0.0.1"], resolve6: async () => ["::1", "::ffff:7f00:1"] };
+        const r = await fetchPackage(`http://public.test:${secret.port}/`, { ...options, lookup: safeLookup(resolver) });
+        assert.match(r.error!, /SSRF block: public\.test has no public addresses/);
+        assert.strictEqual(secretHits, 0);
+      });
+
+      await test("with nothing replaced, local addresses are refused in every spelling", async () => {
+        for (const h of ["127.0.0.1", "localhost", "2130706433", "0x7f.1", "[::1]", "[::ffff:127.0.0.1]"]) {
+          assert.match((await fetchPackage(`http://${h}:${secret.port}/`)).error!, /SSRF blocked/, h);
+        }
+        assert.strictEqual(secretHits, 0);
+      });
+
+      await test("loops, oversized and slow downloads, errors and web pages end with a message", async () => {
+        assert.match((await fetchPackage(at("/loop"), options)).error!, /Too many redirects/);
+        assert.match((await fetchPackage(at("/big"), { ...options, maxBytes: 1000 })).error!, /larger than 1000/);
+        assert.match((await fetchPackage(at("/slow"), { ...options, timeoutMs: 300 })).error!, /took too long/);
+        assert.match((await fetchPackage(at("/html"), options)).error!, /not JSON/);
+        assert.match((await fetchPackage(at("/gone"), options)).error!, /HTTP 404/);
+      });
+
+      await test("reserved IPv6 ranges are refused and a public address is not", async () => {
+        const first = (ip: string) => new Promise<string | null>(done =>
+          (safeLookup({ resolve4: async () => [], resolve6: async () => [ip] }) as any)("x.test", {}, (e: any, a: string) => done(e ? null : a)));
+        for (const ip of ["::", "::1", "::7f00:1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "fc00::1", "fd12::1", "fe80::1", "febf::1", "ff02::1"]) {
+          assert.strictEqual(await first(ip), null, ip);
+        }
+        assert.strictEqual(await first("2606:4700:4700::1111"), "2606:4700:4700::1111");
+      });
+    } finally {
+      await secret.close();
+      await outside.close();
+    }
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+run().catch((err) => { console.error(err); process.exit(1); });

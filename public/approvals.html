@@ -39,6 +39,10 @@
 
     .code-preview { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 12px; max-height: 200px; overflow-y: auto; font-family: monospace; font-size: 12px; white-space: pre-wrap; color: #94a3b8; display: none; }
     .code-preview.show { display: block; }
+    .code-files { display: none; }
+    .code-files.show { display: block; }
+    .code-files h4 { font-size: 12px; color: #94a3b8; margin-bottom: 6px; font-family: monospace; }
+    .code-files .code-preview { display: block; max-height: 320px; }
 
     .card-actions { display: flex; gap: 8px; align-items: center; }
     .btn-approve { background: #16a34a; color: #fff; }
@@ -86,6 +90,7 @@
   <script>
     let currentFilter = 'pending';
     let allApprovals = [];
+    const openCode = new Set(); // stays open when the list refreshes
 
     function getToken() { return localStorage.getItem('wardyn_api_token') || localStorage.getItem('secureclaw_api_token') || ''; }
     function getCsrf() { const m = document.cookie.match(/(?:^|;\s*)wardyn_csrf=([^;]+)/); return m ? m[1] : ''; }
@@ -161,11 +166,11 @@
       let warningsHtml = '';
       if (approval.astWarnings && approval.astWarnings.length > 0) {
         warningsHtml = `<div class="ast-warnings">
-          <h4>AST Analysis (${blockers.length} blocked, ${warnings.length} warnings)</h4>
+          <h4>Checks (${blockers.length} dangerous, ${warnings.length} warnings)</h4>
           ${approval.astWarnings.map(w => `
-            <div class="warning-item ${w.severity}">
+            <div class="warning-item ${escapeHtml(w.severity)}">
               <span class="warning-dot"></span>
-              <span>${w.location ? w.location + ': ' : ''}${escapeHtml(w.description)}</span>
+              <span>${w.location ? escapeHtml(w.location) + ': ' : ''}${escapeHtml(w.description)}</span>
             </div>
           `).join('')}
         </div>`;
@@ -192,26 +197,30 @@
       return `<div class="approval-card ${hasBlockers ? 'has-blockers' : ''}" id="card-${approval.id}">
         <div class="card-header">
           <span class="skill-name">${escapeHtml(approval.skillName)}</span>
-          <span class="badge ${approval.type}">${approval.type}</span>
+          <span class="badge ${escapeHtml(approval.type)}">${escapeHtml(approval.type)}</span>
         </div>
         <div class="card-meta">
-          <span>${approval.language}</span>
+          <span>${escapeHtml(approval.language)}</span>
           <span>${date}</span>
           ${approval.author ? '<span>by ' + escapeHtml(approval.author) + '</span>' : ''}
           <span>${escapeHtml(approval.description)}</span>
         </div>
         ${warningsHtml}
-        <div class="code-preview" id="code-${approval.id}">${escapeHtml(approval.code)}</div>
+        <div class="code-files${openCode.has(approval.id) ? ' show' : ''}" id="code-${approval.id}">
+          ${approval.files.map(f => `<h4>${escapeHtml(f.name)}${f.name === 'index.ts' ? ' (the file Wardyn runs)' : ''}</h4>
+          <div class="code-preview">${escapeHtml(f.content)}</div>`).join('')}
+        </div>
         ${actionsHtml}
       </div>`;
     }
 
     function toggleCode(id) {
-      document.getElementById('code-' + id).classList.toggle('show');
+      const open = document.getElementById('code-' + id).classList.toggle('show');
+      if (open) openCode.add(id); else openCode.delete(id);
     }
 
     async function approveSkill(id) {
-      if (!confirm('Approve and activate this skill?')) return;
+      if (!confirm('Approve and activate this skill? It will run with Wardyn\'s access to this computer.')) return;
       try {
         const res = await fetch(`/api/approvals/${id}/approve`, { method: 'POST', headers: authHeaders() });
         const data = await res.json();

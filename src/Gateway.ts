@@ -22,7 +22,7 @@ import { pushCanvas, listCanvas, getCanvas, clearCanvas, pruneCanvas, type Canva
 import { getProviderName, setProviderName, getModelConfig, setModel, chatErrorReply } from "./llm/router.js";
 import { getUsageSummary, isBudgetExceeded } from "./llm/usageStore.js";
 import { buildSkill } from "./builder/builderAgent.js";
-import { deleteSkill, isProtected } from "./builder/skillWriter.js";
+import { deleteSkill, isProtected, writeSkill } from "./builder/skillWriter.js";
 import { auditLogger } from "./security/auditLog.js";
 import { exportSkill, importSkill, importFromUrl, fetchPackage, queueImportForApproval, listPackages, getPackage, deletePackage } from "./hub/hubManager.js";
 import { getMaskedSecrets, setSkillSecret, deleteSkillSecret, initSkillSecrets, migrateLegacySecrets } from "./security/skillSecrets.js";
@@ -358,8 +358,6 @@ app.post("/api/skills/build", rateLimit, requireAuth, async (req, res) => {
       if (isApprovalRequired()) {
         // Run AST analysis for the approval review
         const astResult = await assertCodeSafe(result.code, result.language);
-        // Delete the skill that buildSkill() already wrote (it'll be re-installed on approval)
-        try { deleteSkill(result.name); } catch {}
         const approval = submitForApproval(result, "build", astResult.warnings);
         return res.json({
           ok: true,
@@ -370,6 +368,7 @@ app.post("/api/skills/build", rateLimit, requireAuth, async (req, res) => {
           skill: result,
         });
       }
+      writeSkill(result);
       reloadSkills();
     }
     res.json({ ok: result.success, skill: result });
@@ -412,7 +411,7 @@ app.post("/api/hub/import", requireAuth, async (req, res) => {
   const smokeTestFlag = req.query.smokeTest === "true";
   try {
     // If approval required, validate but don't install — route to queue
-    if (isApprovalRequired() && req.body?.code) {
+    if (isApprovalRequired()) {
       const queued = await queueImportForApproval(req.body);
       return res.status(queued.status).json(queued.body);
     }

@@ -6,24 +6,22 @@ import path from "path";
 import { generateSampleArgs } from "./sampleArgs.js";
 import type { SmokeTestResult } from "./types.js";
 
-const SKILLS_DIR = path.join(process.cwd(), "skills");
 const SANDBOX_DIR = path.join(process.cwd(), "sandbox");
 const TS_TIMEOUT = 5_000;    // 5s for isolated-vm
 const SUB_TIMEOUT = 10_000;  // 10s for subprocess
 const MAX_OUTPUT = 4_000;
 
 /**
- * Run a smoke test on a generated skill.
+ * Run a smoke test on the skill files in `skillDir` (a build folder, see stageSkill).
  * Returns result without throwing — errors are captured in the result.
  */
 export async function smokeTest(
-  skillName: string,
+  skillDir: string,
   language: string,
   parameters: Record<string, unknown>,
   providedSampleArgs?: Record<string, unknown>
 ): Promise<SmokeTestResult> {
   const start = Date.now();
-  const skillDir = path.join(SKILLS_DIR, skillName);
   // Use LLM-provided sample args if available, fall back to auto-generated
   const sampleArgs = providedSampleArgs ?? generateSampleArgs(parameters);
 

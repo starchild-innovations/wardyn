@@ -49,6 +49,8 @@ export interface SkillManifest {
   author: string;
   timestamp: string;      // ISO 8601
   capabilities?: string[]; // declared tool capabilities
+  /** SHA-256 over everything in the package that is installed (see contentHash). */
+  contentHash?: string;
 }
 
 export interface SignedManifest {
@@ -102,6 +104,19 @@ function codeHash(code: string): string {
   return createHash("sha256").update(code).digest("hex");
 }
 
+/** The parts of a package that end up on disk or in the model's tool list. */
+export interface SignedContent {
+  code: string;
+  wrapperCode?: string;
+  skillMd?: string;
+  parameters?: unknown;
+}
+
+/** SHA-256 over the code, the launcher, SKILL.md and the parameters together. */
+export function contentHash(c: SignedContent): string {
+  return codeHash(JSON.stringify([c.code, c.wrapperCode ?? null, c.skillMd ?? null, c.parameters ?? null]));
+}
+
 /** Canonical JSON representation of a manifest (deterministic for signing) */
 function canonicalize(manifest: SkillManifest): string {
   return JSON.stringify(manifest, Object.keys(manifest).sort());
@@ -127,7 +142,8 @@ export function createSignedManifest(
   language: string,
   code: string,
   author: string,
-  capabilities?: string[]
+  capabilities?: string[],
+  content?: SignedContent
 ): SignedManifest {
   const manifest: SkillManifest = {
     name,
@@ -137,6 +153,7 @@ export function createSignedManifest(
     author,
     timestamp: new Date().toISOString(),
     capabilities,
+    ...(content ? { contentHash: contentHash(content) } : {}),
   };
   return signManifest(manifest);
 }
@@ -173,7 +190,7 @@ export function verifySkillCode(signed: SignedManifest, code: string): {
   if (actual !== signed.manifest.codeHash) {
     return {
       valid: false,
-      reason: `Code hash mismatch: expected ${signed.manifest.codeHash.slice(0, 12)}..., got ${actual.slice(0, 12)}...`,
+      reason: `Code hash mismatch: expected ${String(signed.manifest.codeHash).slice(0, 12)}..., got ${actual.slice(0, 12)}...`,
     };
   }
 

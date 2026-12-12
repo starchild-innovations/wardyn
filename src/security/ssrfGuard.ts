@@ -1,6 +1,8 @@
 import { URL } from "url";
 import dns from "dns/promises";
 import net from "net";
+import http from "http";
+import https from "https";
 import type { LookupFunction } from "net";
 
 /**
@@ -41,6 +43,19 @@ function isPrivateIPv4(ip: string): string | null {
   return null;
 }
 
+// Reserved IPv6 ranges, and the ones that carry an IPv4 address inside them.
+const RESERVED_V6 = new net.BlockList();
+RESERVED_V6.addSubnet("::", 96, "ipv6");            // unspecified, loopback, IPv4-compatible
+RESERVED_V6.addSubnet("64:ff9b::", 96, "ipv6");     // NAT64
+RESERVED_V6.addSubnet("64:ff9b:1::", 48, "ipv6");   // local-use NAT64
+RESERVED_V6.addSubnet("100::", 64, "ipv6");         // discard
+RESERVED_V6.addSubnet("2001::", 32, "ipv6");        // Teredo
+RESERVED_V6.addSubnet("2002::", 16, "ipv6");        // 6to4
+RESERVED_V6.addSubnet("fc00::", 7, "ipv6");         // unique local
+RESERVED_V6.addSubnet("fe80::", 10, "ipv6");        // link-local
+RESERVED_V6.addSubnet("fec0::", 10, "ipv6");        // site-local
+RESERVED_V6.addSubnet("ff00::", 8, "ipv6");         // multicast
+
 function isPrivateIPv6(ip: string): string | null {
   const lower = ip.toLowerCase();
   if (lower === "::1" || lower === "::") return "loopback-v6";
@@ -50,8 +65,9 @@ function isPrivateIPv6(ip: string): string | null {
   if (lower.startsWith("::ffff:")) {
     const v4 = lower.slice(7);
     if (net.isIPv4(v4)) return isPrivateIPv4(v4);
+    return "ipv4-mapped-v6";
   }
-  return null;
+  return RESERVED_V6.check(ip, "ipv6") ? "reserved-v6" : null;
 }
 
 function isPrivateIP(ip: string): string | null {
@@ -177,14 +193,19 @@ export function quickSSRFCheck(rawUrl: string): SSRFCheckResult {
  *
  * This closes the TOCTOU window between DNS pre-flight and connect.
  */
-export function safeLookup(): LookupFunction {
+export interface Resolver {
+  resolve4(host: string): Promise<string[]>;
+  resolve6(host: string): Promise<string[]>;
+}
+
+export function safeLookup(resolver: Resolver = dns): LookupFunction {
   return ((hostname, options, cb) => {
     const callback = typeof options === "function" ? options : cb;
     const opts = typeof options === "function" ? {} : (options ?? {});
     // Resolve both families, then filter private before handing one back.
     Promise.all([
-      dns.resolve4(hostname).catch(() => [] as string[]),
-      dns.resolve6(hostname).catch(() => [] as string[]),
+      resolver.resolve4(hostname).catch(() => [] as string[]),
+      resolver.resolve6(hostname).catch(() => [] as string[]),
     ]).then(([v4, v6]) => {
       const candidates: { address: string; family: number }[] = [
         ...v4.map(a => ({ address: a, family: 4 })),
@@ -202,4 +223,75 @@ export function safeLookup(): LookupFunction {
       (callback as any)(err);
     });
   }) as LookupFunction;
+}
+
+export interface GuardedGetOptions {
+  maxBytes?: number;
+  timeoutMs?: number;
+  maxRedirects?: number;
+  /** Replaced in tests only. */
+  check?: (url: string) => Promise<SSRFCheckResult>;
+  lookup?: LookupFunction;
+}
+
+/**
+ * GET a URL without ever connecting to a private address. Every address in a
+ * redirect chain goes through checkSSRF, and the connection itself uses
+ * safeLookup, so a name that changes its address after the check is refused
+ * too. (fetch() cannot do this: it ignores a Node `agent` and its lookup.)
+ */
+export async function guardedGet(
+  rawUrl: string,
+  opts: GuardedGetOptions = {}
+): Promise<{ status: number; statusText: string; body: string }> {
+  const { maxBytes = 5 * 1024 * 1024, timeoutMs = 30_000, maxRedirects = 5 } = opts;
+  const check = opts.check ?? checkSSRF;
+  const lookup = opts.lookup ?? safeLookup();
+  const signal = AbortSignal.timeout(timeoutMs);
+
+  let url = rawUrl;
+  for (let hop = 0; ; hop++) {
+    const allowed = await check(url);
+    if (!allowed.allowed) throw new Error(`SSRF blocked: ${allowed.reason}`);
+
+    const res = await getOnce(url, lookup, signal, maxBytes);
+    if (![301, 302, 303, 307, 308].includes(res.status) || !res.location) return res;
+    if (hop >= maxRedirects) throw new Error(`Too many redirects (more than ${maxRedirects})`);
+    url = new URL(res.location, url).toString();
+  }
+}
+
+function getOnce(
+  url: string, lookup: LookupFunction, signal: AbortSignal, maxBytes: number
+): Promise<{ status: number; statusText: string; location?: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const fail = (err: Error) =>
+      reject(signal.aborted ? new Error("The download took too long") : err);
+    const client = url.startsWith("https:") ? https : http;
+    // agent: false opens a new connection, so none is reused that was opened
+    // without this lookup.
+    const req = client.request(url, { agent: false, lookup, signal, headers: { accept: "application/json" } }, (res) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > maxBytes) {
+          // Settle first: the end of a short reply may already be on its way.
+          reject(new Error(`The download is larger than ${maxBytes} bytes`));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("error", fail);
+      res.on("end", () => resolve({
+        status: res.statusCode ?? 0,
+        statusText: res.statusMessage ?? "",
+        location: res.headers.location,
+        body: Buffer.concat(chunks).toString("utf8"),
+      }));
+    });
+    req.on("error", fail);
+    req.end();
+  });
 }

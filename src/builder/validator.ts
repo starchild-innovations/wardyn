@@ -3,12 +3,11 @@ import { writeFileSync, unlinkSync } from "fs";
 import path from "path";
 import type { ValidationResult } from "./types.js";
 
-const SKILLS_DIR = path.join(process.cwd(), "skills");
 const SANDBOX_DIR = path.join(process.cwd(), "sandbox");
 const TIMEOUT_MS = 30_000;
 
-export async function validate(skillName: string, language: string): Promise<ValidationResult> {
-  const skillDir = path.join(SKILLS_DIR, skillName);
+/** Check the skill files in `skillDir` (a build folder, see stageSkill). */
+export async function validate(skillDir: string, language: string): Promise<ValidationResult> {
 
   switch (language) {
     case "typescript":

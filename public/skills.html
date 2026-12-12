@@ -413,7 +413,9 @@ async function buildSkill(overwrite) {
 
     if (j.ok && skill?.success) {
       const retryNote = (skill.attempts > 1) ? ` (fixed after ${skill.attempts} attempts)` : '';
-      buildMsg.textContent = `Skill "${skill.name}" built successfully in ${skill.language}!${retryNote}`;
+      buildMsg.textContent = j.requiresApproval
+        ? `Skill "${skill.name}" built in ${skill.language}${retryNote}. It is not installed yet: review it on the Approvals page.`
+        : `Skill "${skill.name}" built successfully in ${skill.language}!${retryNote}`;
       buildMsg.className = 'msg ok';
       showCodePreview(skill);
       loadSkills();

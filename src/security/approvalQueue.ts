@@ -10,7 +10,7 @@ import { existsSync, writeFileSync, mkdirSync, rmSync } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 import type { BuilderResult } from "../builder/types.js";
-import { writeSkill, isPlainSkillName } from "../builder/skillWriter.js";
+import { writeSkill, skillFiles, skillExists, isPlainSkillName, type SkillFile } from "../builder/skillWriter.js";
 import type { ASTWarning } from "./astAnalyzer.js";
 import { getDb } from "../db.js";
 import { paths } from "../paths.js";
@@ -28,6 +28,8 @@ export interface ApprovalRequest {
   code: string;
   wrapperCode?: string;
   skillMd: string;
+  /** Every file that approving installs, exactly as it will be written. */
+  files: SkillFile[];
   parameters: Record<string, unknown>;
   secrets?: Record<string, { description: string; required?: boolean }>;
   sampleArgs?: Record<string, unknown>;
@@ -56,6 +58,10 @@ function rowToApproval(r: any): ApprovalRequest {
     code: r.code,
     wrapperCode: r.wrapper_code ?? undefined,
     skillMd: r.skill_md,
+    files: skillFiles({
+      language: r.language, code: r.code,
+      wrapperCode: r.wrapper_code ?? undefined, skillMd: r.skill_md,
+    }),
     parameters: JSON.parse(r.parameters),
     secrets: r.secrets ? JSON.parse(r.secrets) : undefined,
     sampleArgs: r.sample_args ? JSON.parse(r.sample_args) : undefined,
@@ -67,6 +73,16 @@ function rowToApproval(r: any): ApprovalRequest {
     astWarnings: r.ast_warnings ? JSON.parse(r.ast_warnings) : undefined,
     validationOutput: r.validation_output ?? undefined,
   };
+}
+
+/** Remove the review copy, unless another waiting request has the same name. */
+function removePendingCopy(skillName: string): void {
+  if (!isPlainSkillName(skillName)) return;
+  const others = getDb()
+    .prepare("SELECT COUNT(*) AS n FROM approvals WHERE skill_name = ? AND status = 'pending'")
+    .get(skillName) as { n: number };
+  if (others.n > 0) return;
+  try { rmSync(path.join(PENDING_DIR, skillName), { recursive: true, force: true }); } catch {}
 }
 
 /* ───────── Public API ───────── */
@@ -89,18 +105,18 @@ export function submitForApproval(
 
   // Write skill files to pending directory for review
   const pendingSkillDir = path.join(PENDING_DIR, result.name);
-  if (!existsSync(pendingSkillDir)) mkdirSync(pendingSkillDir, { recursive: true });
+  rmSync(pendingSkillDir, { recursive: true, force: true });
+  mkdirSync(pendingSkillDir, { recursive: true });
+  for (const file of skillFiles(result)) {
+    writeFileSync(path.join(pendingSkillDir, file.name), file.content, "utf8");
+  }
 
-  const LANGUAGE_FILES: Record<string, string> = { python: "main.py", go: "main.go", cpp: "main.cpp" };
-  const indexContent = result.wrapperCode ?? result.code;
-  writeFileSync(path.join(pendingSkillDir, "index.ts"), indexContent, "utf8");
-  writeFileSync(path.join(pendingSkillDir, "SKILL.md"), result.skillMd, "utf8");
-
-  if (result.language !== "typescript") {
-    const mainFile = LANGUAGE_FILES[result.language];
-    if (mainFile) {
-      writeFileSync(path.join(pendingSkillDir, mainFile), result.code, "utf8");
-    }
+  const notes = [...(astWarnings ?? [])];
+  if (skillExists(result.name)) {
+    notes.unshift({
+      type: "replaces", severity: "warn",
+      description: `Approving this replaces the installed skill "${result.name}". Rejecting it keeps the installed one.`,
+    });
   }
 
   // Persist to SQLite
@@ -116,7 +132,7 @@ export function submitForApproval(
     JSON.stringify(result.parameters), result.secrets ? JSON.stringify(result.secrets) : null,
     result.sampleArgs ? JSON.stringify(result.sampleArgs) : null,
     author ?? null, now,
-    astWarnings ? JSON.stringify(astWarnings) : null,
+    notes.length > 0 ? JSON.stringify(notes) : null,
     result.validationOutput ?? null,
   );
 
@@ -164,10 +180,9 @@ export function approveSkill(approvalId: string): { ok: boolean; error?: string 
     return { ok: false, error: `Failed to install skill: ${err.message}` };
   }
 
-  try { rmSync(pendingDir, { recursive: true, force: true }); } catch {}
-
   db.prepare("UPDATE approvals SET status = 'approved', reviewed_at = ? WHERE id = ?")
     .run(Date.now(), approvalId);
+  removePendingCopy(request.skillName);
 
   return { ok: true };
 }
@@ -184,13 +199,9 @@ export function rejectSkill(approvalId: string, reason?: string): { ok: boolean;
   // Only ever delete a folder directly under skills_pending/. A request saved
   // by an older version may carry a name that points elsewhere; mark it
   // rejected and leave the disk alone.
-  if (isPlainSkillName(row.skill_name)) {
-    const pendingDir = path.join(PENDING_DIR, row.skill_name);
-    try { rmSync(pendingDir, { recursive: true, force: true }); } catch {}
-  }
-
   db.prepare("UPDATE approvals SET status = 'rejected', reviewed_at = ?, reject_reason = ? WHERE id = ?")
     .run(Date.now(), reason ?? null, approvalId);
+  removePendingCopy(row.skill_name);
 
   return { ok: true };
 }

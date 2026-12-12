@@ -1,7 +1,7 @@
 import { callLLM } from "../llm/router.js";
 import { assertSafe } from "../security/safetySpine.js";
 import { assertCodeSafe } from "../security/astAnalyzer.js";
-import { sanitizeName, skillExists, isProtected, writeSkill } from "./skillWriter.js";
+import { sanitizeName, skillExists, isProtected, stageSkill, removeStage } from "./skillWriter.js";
 import { validate } from "./validator.js";
 import { smokeTest } from "./smokeTest.js";
 import type { BuilderRequest, BuilderResult } from "./types.js";
@@ -241,6 +241,12 @@ function compileCpp(source: string, output: string): Promise<void> {
 }
 `,
 };
+
+/** The launcher Wardyn itself writes for a Python, Go or C++ skill. */
+export function standardWrapper(language: string, parameters: unknown): string | undefined {
+  const template = Object.hasOwn(WRAPPER_TEMPLATES, language) ? WRAPPER_TEMPLATES[language] : undefined;
+  return template?.(JSON.stringify(parameters ?? {}, null, 2));
+}
 
 function parseResponse(text: string): any {
   // Strip markdown fences if present
@@ -497,6 +503,11 @@ function mapUserArgsToParams(
   return mapped;
 }
 
+/**
+ * Generate a skill, then check and try it in a build folder. This installs
+ * nothing: the caller queues the result for approval, or installs it with
+ * writeSkill when the approval queue is off.
+ */
 export async function buildSkill(
   request: BuilderRequest,
   apiKey: string,
@@ -517,79 +528,85 @@ export async function buildSkill(
     };
   }
 
-  for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
-    result.attempts = attempt;
+  let stage = "";
+  try {
+    for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+      result.attempts = attempt;
 
-    // Write files to disk
-    writeSkill(result);
+      // A fresh build folder for each attempt
+      if (stage) removeStage(stage);
+      stage = stageSkill(result);
 
-    // Validate the generated code
-    const validation = await validate(result.name, result.language);
-    result.validationOutput = validation.output;
-    result.success = validation.valid;
+      // Validate the generated code
+      const validation = await validate(stage, result.language);
+      result.validationOutput = validation.output;
+      result.success = validation.valid;
 
-    // If validation failed, retry with error context
-    if (!validation.valid) {
-      if (attempt <= MAX_RETRIES) {
-        result.retryLog!.push(`Attempt ${attempt}: validation failed — ${validation.output.slice(0, 200)}`);
-        try {
-          const fixed = await regenerate(
-            request, result.code, result.language,
-            validation.output, "validation", apiKey
-          );
-          // Preserve name and carry forward metadata
-          fixed.name = result.name;
-          fixed.retryLog = result.retryLog;
-          result = fixed;
-          continue;
-        } catch {
-          // If regenerate itself fails, stop retrying
-          break;
+      // If validation failed, retry with error context
+      if (!validation.valid) {
+        if (attempt <= MAX_RETRIES) {
+          result.retryLog!.push(`Attempt ${attempt}: validation failed — ${validation.output.slice(0, 200)}`);
+          try {
+            const fixed = await regenerate(
+              request, result.code, result.language,
+              validation.output, "validation", apiKey
+            );
+            // Preserve name and carry forward metadata
+            fixed.name = result.name;
+            fixed.retryLog = result.retryLog;
+            result = fixed;
+            continue;
+          } catch {
+            // If regenerate itself fails, stop retrying
+            break;
+          }
         }
+        break;
       }
-      break;
-    }
 
-    // Run smoke test if validation passed — user-provided args take priority
-    try {
-      const effectiveTestArgs = userTestArgs
-        ? mapUserArgsToParams(userTestArgs, result.parameters)
-        : result.sampleArgs;
-      result.smokeTest = await smokeTest(result.name, result.language, result.parameters, effectiveTestArgs);
-    } catch (err: any) {
-      result.smokeTest = { passed: false, output: "", error: err.message, duration: 0 };
-    }
+      // Run smoke test if validation passed — user-provided args take priority
+      try {
+        const effectiveTestArgs = userTestArgs
+          ? mapUserArgsToParams(userTestArgs, result.parameters)
+          : result.sampleArgs;
+        result.smokeTest = await smokeTest(stage, result.language, result.parameters, effectiveTestArgs);
+      } catch (err: any) {
+        result.smokeTest = { passed: false, output: "", error: err.message, duration: 0 };
+      }
 
-    // If smoke test failed with a network/external-resource error, treat as soft pass
-    // The code itself is likely correct — the test data just couldn't reach the resource
-    if (result.smokeTest && !result.smokeTest.passed && result.smokeTest.softFail) {
-      result.success = true; // deploy the skill anyway
-      break;
-    }
+      // If smoke test failed with a network/external-resource error, treat as soft pass
+      // The code itself is likely correct — the test data just couldn't reach the resource
+      if (result.smokeTest && !result.smokeTest.passed && result.smokeTest.softFail) {
+        result.success = true; // accept the skill anyway
+        break;
+      }
 
-    // If smoke test failed (non-network), retry with error context
-    if (result.smokeTest && !result.smokeTest.passed) {
-      const smokeError = result.smokeTest.error || result.smokeTest.output || "Unknown runtime error";
-      if (attempt <= MAX_RETRIES) {
-        result.retryLog!.push(`Attempt ${attempt}: smoke test failed — ${smokeError.slice(0, 200)}`);
-        try {
-          const fixed = await regenerate(
-            request, result.code, result.language,
-            smokeError, "smoke_test", apiKey
-          );
-          fixed.name = result.name;
-          fixed.retryLog = result.retryLog;
-          result = fixed;
-          continue;
-        } catch {
-          break;
+      // If smoke test failed (non-network), retry with error context
+      if (result.smokeTest && !result.smokeTest.passed) {
+        const smokeError = result.smokeTest.error || result.smokeTest.output || "Unknown runtime error";
+        if (attempt <= MAX_RETRIES) {
+          result.retryLog!.push(`Attempt ${attempt}: smoke test failed — ${smokeError.slice(0, 200)}`);
+          try {
+            const fixed = await regenerate(
+              request, result.code, result.language,
+              smokeError, "smoke_test", apiKey
+            );
+            fixed.name = result.name;
+            fixed.retryLog = result.retryLog;
+            result = fixed;
+            continue;
+          } catch {
+            break;
+          }
         }
+        break;
       }
+
+      // Both validation and smoke test passed
       break;
     }
-
-    // Both validation and smoke test passed
-    break;
+  } finally {
+    if (stage) removeStage(stage);
   }
 
   return result;
