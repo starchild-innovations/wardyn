@@ -203,12 +203,15 @@ async function loadSkills() {
           const names = missing.map(([k]) => k).join(', ');
           secretsBadge = `<span class="secrets-badge missing" title="Missing: ${esc(names)}">keys needed</span>`;
         } else {
-          secretsBadge = `<span class="secrets-badge ok" title="All secrets configured">keys ok</span>`;
+          const unset = Object.keys(s.secrets).filter(k => !configured.includes(k));
+          secretsBadge = unset.length > 0
+            ? `<span class="secrets-badge none" title="Optional, not set: ${esc(unset.join(', '))}">keys optional</span>`
+            : `<span class="secrets-badge ok" title="All secrets configured">keys ok</span>`;
         }
       }
       return `<tr>
         <td class="skill-name">${esc(s.name)}${secretsBadge}</td>
-        <td>${esc(s.description.slice(0, 100))}</td>
+        <td>${esc(summary(s.name, s.description))}</td>
         <td><span class="skill-status ${s.hasExecute ? 'active' : 'inactive'}"></span></td>
         <td>${prot
           ? '<span class="protected">built-in</span>'
@@ -219,6 +222,16 @@ async function loadSkills() {
   } catch (e) {
     body.innerHTML = `<tr><td colspan="4" style="color:#fca5a5">Error: ${esc(String(e))}</td></tr>`;
   }
+}
+
+// The first sentence or two of a SKILL.md, without its heading and labels.
+function summary(name, text) {
+  const lines = String(text || '').split(/\r?\n/).map(l => l.trim());
+  let line = lines.find(l => l && !l.startsWith('#')) || name;
+  line = line.replace(/^Purpose:\s*/i, '');
+  if (line.startsWith(name)) line = line.slice(name.length).replace(/^\s*[\u2014:-]+\s*/, '') || name;
+  line = line.charAt(0).toUpperCase() + line.slice(1);
+  return line.length <= 100 ? line : line.slice(0, 100).replace(/[\s,;:(&]*\s\S*$/, '') + '...';
 }
 
 function esc(s) {

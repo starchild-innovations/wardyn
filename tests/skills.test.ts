@@ -435,6 +435,17 @@ async function run() {
     assert.match(card(undefined, "import").text, /^Not tested/);
   });
 
+  await test("the Skills page describes a skill in plain words", () => {
+    const page = fs.readFileSync(path.join(REPO, "public", "skills.html"), "utf8").replace(/\r\n/g, "\n");
+    const source = page.match(/function summary\(name, text\) \{[\s\S]*?\n\}/)![0];
+    const summary = new Function(`${source}; return summary;`)();
+    assert.strictEqual(summary("pdf_skill", "# pdf_skill\r\nPurpose: Extract text.\r\nCall name: x"), "Extract text.");
+    assert.strictEqual(summary("a_skill", "a_skill \u2014 coordinate across sessions."), "Coordinate across sessions.");
+    assert.strictEqual(summary("a_skill", "# a_skill"), "A_skill");
+    const long = summary("a_skill", "word ".repeat(60));
+    assert.ok(long.length <= 103 && long.endsWith("word..."), long);
+  });
+
   section("importing from a URL");
   {
     let secretHits = 0;
