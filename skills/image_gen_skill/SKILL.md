@@ -1,8 +1,8 @@
 # image_gen_skill
-Purpose: Generate images using OpenAI's DALL-E 3. Saves generated images to /output/ for viewing.
+Purpose: Generate images with OpenAI's image model. Saves generated images to /output/ for viewing.
 Call name: "image_gen_skill"
-Args: { prompt: "a cat wearing a space helmet", size?: "1024x1024", quality?: "standard"|"hd", style?: "vivid"|"natural" }
-Sizes: 1024x1024 (square), 1024x1792 (portrait), 1792x1024 (landscape), 512x512, 256x256
+Args: { prompt: "a cat wearing a space helmet", size?: "1024x1024", quality?: "low"|"medium"|"high" }. Put the style you want in the prompt.
+Sizes: 1024x1024 (square), 1024x1536 (portrait), 1536x1024 (landscape)
 Secrets (optional): OPENAI_API_KEY in Skill Secrets. Falls back to the OpenAI key from provider vault if not set.
-Returns: JSON with { status, prompt, path, size, quality, style, revisedPrompt, bytes, elapsedMs }
+Returns: JSON with { status, prompt, path, model, size, quality, bytes, elapsedMs }
 The image is accessible at the returned path (e.g. /output/generated_123.png).

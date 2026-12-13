@@ -34,6 +34,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | --- | --- | --- | --- |
 | `LLM_PROVIDER` | no | `openai` | `openai`, `anthropic` or `ollama`. A provider chosen in Settings (`config/provider.json`) takes priority. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | no | `claude-sonnet-5-5` / `gpt-5.4` | Model for each provider. The Setup page's choice (`config/models.json`) takes priority. Claude 4.6 and later use adaptive thinking, which counts toward the reply's token limit. |
+| `OPENAI_IMAGE_MODEL` | no | `gpt-image-2.6-flare` | Model for the image skill. OpenAI retires image models about once a year; set a newer one here if images stop working. |
 | `LLM_FALLBACK_ORDER` | no | `openai,anthropic,ollama` | Providers tried when the chosen one fails. See **Model providers and fallback** below. |
 | `LLM_TIMEOUT_SECONDS` | no | `300` | How long to wait for one reply from OpenAI or Anthropic. After that the call fails with a plain message and the fallback providers are tried. Ollama has its own fixed limit of 120 seconds. |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | no | — | Read by `npm run store-key`, and used directly only when falling back to that provider. The main provider's key must be in the encrypted vault (Setup page or `npm run store-key`). |

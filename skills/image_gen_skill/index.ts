@@ -6,21 +6,16 @@ import { getSkillSecret } from "../../src/security/skillSecrets.js";
 export const parameters = {
   type: "object",
   properties: {
-    prompt: { type: "string", description: "Description of the image to generate" },
+    prompt: { type: "string", description: "Description of the image to generate, including the style you want" },
     size: {
       type: "string",
-      enum: ["1024x1024", "1024x1792", "1792x1024", "512x512", "256x256"],
-      description: "Image dimensions (default: 1024x1024)",
+      enum: ["1024x1024", "1024x1536", "1536x1024"],
+      description: "Image dimensions: square, portrait or landscape (default: 1024x1024)",
     },
     quality: {
       type: "string",
-      enum: ["standard", "hd"],
-      description: "Image quality (default: standard). HD costs more.",
-    },
-    style: {
-      type: "string",
-      enum: ["vivid", "natural"],
-      description: "Image style (default: vivid)",
+      enum: ["low", "medium", "high"],
+      description: "Image quality (default: medium). Higher quality costs more.",
     },
   },
   required: ["prompt"],
@@ -28,7 +23,7 @@ export const parameters = {
 
 export const secrets = {
   OPENAI_API_KEY: {
-    description: "OpenAI API key for DALL-E image generation. If not set, falls back to the provider vault key.",
+    description: "OpenAI API key for image generation. If not set, falls back to the provider vault key.",
     required: false,
   },
 };
@@ -38,11 +33,25 @@ export const secrets = {
 const OUTPUT_DIR = path.join(process.cwd(), "output");
 const API_URL = "https://api.openai.com/v1/images/generations";
 
+// DALL-E 3 was removed from OpenAI's API on 12 May 2026. OpenAI retires image
+// models about once a year, so the model can be changed without a new release.
+const DEFAULT_MODEL = "gpt-image-2.6-flare";
+
+// Values DALL-E 3 took, which the model may still ask for from an older chat.
+const OLD_VALUES: Record<string, string> = {
+  "1024x1792": "1024x1536", "1792x1024": "1536x1024", "512x512": "1024x1024", "256x256": "1024x1024",
+  standard: "medium", hd: "high",
+};
+const current = (value: unknown, fallback: string) => OLD_VALUES[String(value)] ?? String(value || fallback);
+
 /* ────────────────────── execute ────────────────────── */
 
 export async function execute(args: any): Promise<string> {
   const start = Date.now();
-  const { prompt, size = "1024x1024", quality = "standard", style = "vivid" } = args;
+  const { prompt } = args;
+  const size = current(args.size, "1024x1024");
+  const quality = current(args.quality, "medium");
+  const model = process.env.OPENAI_IMAGE_MODEL?.trim() || DEFAULT_MODEL;
 
   if (!prompt || typeof prompt !== "string") {
     return JSON.stringify({ status: "error", error: "prompt is required", elapsedMs: 0 });
@@ -67,20 +76,20 @@ export async function execute(args: any): Promise<string> {
     const res = await axios.post(
       API_URL,
       {
-        model: "dall-e-3",
+        // GPT image models always answer with base64 and refuse response_format and style.
+        model,
         prompt,
         n: 1,
         size,
         quality,
-        style,
-        response_format: "b64_json",
+        output_format: "png",
       },
       {
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
         },
-        timeout: 60000,
+        timeout: 180000,
       },
     );
 
@@ -98,10 +107,9 @@ export async function execute(args: any): Promise<string> {
       status: "ok",
       prompt,
       path: `/output/${filename}`,
+      model,
       size,
       quality,
-      style,
-      revisedPrompt: imageData.revised_prompt || prompt,
       bytes: buffer.length,
       elapsedMs: Date.now() - start,
     });

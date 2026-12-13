@@ -402,6 +402,42 @@ async function run() {
     }
   });
 
+  await test("the image skill asks a current OpenAI model, with values that model takes", async () => {
+    const axios = (await import("axios")).default;
+    const { setSkillSecret, deleteSkillSecret } = await import("../src/security/skillSecrets.js");
+    const { execute } = await import("../skills/image_gen_skill/index.js");
+    const saved = { adapter: axios.defaults.adapter, pass: process.env.KEY_PASSPHRASE, model: process.env.OPENAI_IMAGE_MODEL };
+    process.env.KEY_PASSPHRASE = "image-test-passphrase";
+    delete process.env.OPENAI_IMAGE_MODEL;
+    let sent: any;
+    axios.defaults.adapter = async (config: any) => {
+      sent = JSON.parse(config.data);
+      return { data: { data: [{ b64_json: Buffer.from("png").toString("base64") }] }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    const draw = async (args: any) => {
+      const reply = JSON.parse(await execute(args));
+      assert.strictEqual(reply.status, "ok", reply.error);
+      rmSync(path.join(process.cwd(), reply.path), { force: true });
+      return reply;
+    };
+    setSkillSecret("image_gen_skill", "OPENAI_API_KEY", "test-key");
+    try {
+      await draw({ prompt: "a cat" });
+      assert.deepStrictEqual(sent, { model: "gpt-image-2.6-flare", prompt: "a cat", n: 1, size: "1024x1024", quality: "medium", output_format: "png" });
+      // What DALL-E 3 took
+      await draw({ prompt: "a cat", size: "1792x1024", quality: "hd", style: "vivid" });
+      assert.deepStrictEqual([sent.size, sent.quality, "style" in sent], ["1536x1024", "high", false]);
+      process.env.OPENAI_IMAGE_MODEL = "another-model";
+      assert.strictEqual((await draw({ prompt: "a cat" })).model, "another-model");
+    } finally {
+      deleteSkillSecret("image_gen_skill", "OPENAI_API_KEY");
+      axios.defaults.adapter = saved.adapter;
+      for (const [key, value] of [["KEY_PASSPHRASE", saved.pass], ["OPENAI_IMAGE_MODEL", saved.model]] as const) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
+
   await test("the Setup page's memory files: a missing one is empty, an unreadable one is an error, examples are copied in once", async () => {
     const { readMemoryFiles, saveMemoryFiles, seedPersonalFiles } = await import("../src/memoryFiles.js");
     const saved = process.env.DATA_DIR;
