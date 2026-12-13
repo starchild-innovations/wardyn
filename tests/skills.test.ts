@@ -389,6 +389,19 @@ async function run() {
         assert.match((await validate(py("print('a'\n"), "python")).output, /SyntaxError/);
       });
 
+      if (process.platform === "win32") await test("a Python skill is marked not tested when python3 is not there", async () => {
+        const PATH = process.env.PATH;
+        process.env.PATH = "";
+        try {
+          const dir = stageSkill(skill("a", "print('hi')", { language: "python", wrapperCode: says("x") }));
+          const r = await smokeTest(dir, "python", {}, {});
+          assert.strictEqual(r.passed, false);
+          assert.match(r.notTested ?? "", /no "python3" command/);
+        } finally {
+          process.env.PATH = PATH;
+        }
+      });
+
       await test("the test run lets nothing of Node through to the skill", async () => {
         const code = `export async function execute(): Promise<string> {
           const g: any = globalThis; g.__missing = () => {}; const seen: string[] = [];

@@ -39,8 +39,9 @@ export async function smokeTest(
       }
       case "python":
         result = await smokeTestSubprocess(
-          // The same command the launcher uses
-          process.platform === "win32" ? "python" : "python3", ["-I", path.join(skillDir, "main.py")],
+          // Runs as an ordinary program, before anyone approved it. Do not widen
+          // where this starts (for example to "python" on Windows) without asking.
+          "python3", ["-I", path.join(skillDir, "main.py")],
           sampleArgs, start
         );
         break;
@@ -312,11 +313,13 @@ async function smokeTestSubprocess(
       }
     });
 
-    proc.on("error", (err) => {
+    proc.on("error", (err: NodeJS.ErrnoException) => {
       resolve({
         passed: false,
         output: "",
         error: `Process error: ${err.message}`,
+        // Another attempt at the code cannot install the program.
+        ...(err.code === "ENOENT" ? { notTested: `Wardyn found no "${path.basename(cmd)}" command to try it with.` } : {}),
         duration: Date.now() - startTime,
       });
     });

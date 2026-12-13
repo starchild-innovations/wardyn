@@ -355,8 +355,10 @@ Features that matter for single-operator production use:
   until you approve it, and rejecting a new version leaves the installed one
   alone. Each request says how its test run went. The test run for a
   TypeScript skill has no network, files, modules or stored keys, so a skill
-  that needs any of those is marked "not tested". Imported packages are not
-  test-run. An imported package with a wrong checksum or signature is refused,
+  that needs any of those is marked "not tested". A Python, Go or C++ skill
+  has no such limits: its test run is an ordinary program on your computer,
+  started without Wardyn's keys but before you have approved it. Imported
+  packages are not test-run. An imported package with a wrong checksum or signature is refused,
   and a missing one is shown to you. A valid signature means the package was
   not changed after signing, not that its author can be trusted: read the
   code, because an approved skill runs with Wardyn's access to your
