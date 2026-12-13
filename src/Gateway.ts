@@ -55,6 +55,7 @@ import { verifyDiscordSignature } from "./channels/discord.js";
 import { sqliteRateLimit } from "./security/rateLimit.js";
 import { log, requestLogger as requestLoggerMiddleware, snapshotMetrics } from "./security/logger.js";
 import { paths } from "./paths.js";
+import { readMemoryFiles, saveMemoryFiles, seedPersonalFiles } from "./memoryFiles.js";
 import { hostGuard } from "./security/localGuard.js";
 import { jsonErrorHandler } from "./security/httpErrors.js";
 dotenv.config();
@@ -306,9 +307,7 @@ app.post("/api/ollama/ping", requireAuth, async (req, res) => {
 
 app.get("/api/memory", requireAuth, (_req, res) => {
   try {
-    const memory = fs.readFileSync(paths.memory("MEMORY.md"), "utf8");
-    const soul = fs.readFileSync(paths.memory("SOUL.md"), "utf8");
-    res.json({ memory, soul });
+    res.json({ ok: true, ...readMemoryFiles() });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -320,9 +319,7 @@ app.post("/api/memory", requireAuth, (req, res) => {
     return res.status(400).json({ ok: false, error: "memory and soul must be strings" });
   }
   try {
-    fs.mkdirSync(paths.memory(), { recursive: true });
-    fs.writeFileSync(paths.memory("MEMORY.md"), memory, "utf8");
-    fs.writeFileSync(paths.memory("SOUL.md"), soul, "utf8");
+    saveMemoryFiles({ memory, soul });
     res.json({ ok: true });
   } catch (err: any) {
     res.status(500).json({ ok: false, error: err.message });
@@ -475,7 +472,13 @@ app.get("/api/approvals/:id", requireAuth, (req, res) => {
 
 app.post("/api/approvals/:id/approve", requireAuth, (req, res) => {
   const result = approveSkill(req.params.id);
-  if (result.ok) reloadSkills();
+  if (!result.ok) return res.json(result);
+  reloadSkills();
+  // Installed is not the same as working: a skill can still fail to load.
+  const name = getApproval(req.params.id)?.skillName;
+  if (!skills.find(s => s.name === name)?.execute) {
+    return res.json({ ...result, warning: `"${name}" was installed, but Wardyn could not load it, so it will not run. The server log has the reason.` });
+  }
   res.json(result);
 });
 
@@ -1170,17 +1173,7 @@ attachWebSocket(server, skills, () => getProviderKey(), API_TOKEN);
 if (adminServer) attachWebSocket(adminServer, skills, () => getProviderKey(), API_TOKEN);
 
 // Seed heartbeat jobs from JSON config on first run, then start from SQLite
-// Personal files are git-ignored; fresh installs get the shipped examples.
-function seedFromExample(target: string, example: string): void {
-  try {
-    if (!fs.existsSync(target) && fs.existsSync(example)) {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.copyFileSync(example, target);
-    }
-  } catch {}
-}
-seedFromExample(paths.memory("SOUL.md"), path.join(paths.appRoot, "memory", "SOUL.example.md"));
-seedFromExample(paths.config("heartbeat.json"), path.join(paths.appRoot, "config", "heartbeat.example.json"));
+seedPersonalFiles();
 
 const seeded = seedFromJson();
 const heartbeatJobs = loadHeartbeatConfig();

@@ -8,7 +8,7 @@ import { auditLogger } from "../security/auditLog.js";
 import { checkLoop } from "../security/loopGuard.js";
 import { checkLLMQuota, checkSkillQuota } from "../security/quotaTracker.js";
 import { paths } from "../paths.js";
-import { finalReplyText, replayableTurns } from "./replyGuard.js";
+import { cutOffReplyText, finalReplyText, replayableTurns } from "./replyGuard.js";
 import {
   Session, SessionMessage, ThinkingLevel, THINKING_LEVELS,
   getOrCreateSession, appendToSession, compactIfNeeded, saveSession
@@ -203,7 +203,9 @@ export async function runAgentLoop(
     if (!llmResponse.tool_calls) {
       // An empty reply becomes a plain notice, so the user sees what happened
       // and the session never stores an empty assistant turn.
-      const finalText = finalReplyText(llmResponse.text);
+      const finalText = llmResponse.truncated
+        ? cutOffReplyText(llmResponse.text, llmResponse.cutToolCalls)
+        : finalReplyText(llmResponse.text);
       log(msg.id, { final: finalText, toolResults });
 
       // Save assistant reply to session

@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from "fs";
 import type { LLMProvider, CallPayload, LLMResponse } from "../types.js";
 import { paths } from "../../paths.js";
 import { llmTimeoutMs, explainTimeout } from "../timeout.js";
+import { cutOffReply } from "../chatCompletion.js";
 
 const MODELS_PATH = paths.config("models.json");
 const API_URL = "https://api.anthropic.com/v1/messages";
@@ -199,8 +200,22 @@ function parseResponse(data: any, model: string, renameMaps?: Map<string, Record
     model: data.model ?? model,
   };
 
-  // Check for tool use
   const toolUseBlocks = content.filter((b: any) => b.type === "tool_use");
+  const textBlocks = content.filter((b: any) => b.type === "text");
+  const text = textBlocks.map((b: any) => b.text).join("\n") || null;
+
+  // Current Claude models can decline a request (stop_reason "refusal"), often
+  // with no text; say so plainly instead of returning an empty reply. What came
+  // before the refusal is not complete, so a tool call in it is not run.
+  if (data.stop_reason === "refusal") {
+    return { tool_calls: null, text: "The model declined this request.", usage };
+  }
+
+  if (data.stop_reason === "max_tokens" || data.stop_reason === "model_context_window_exceeded") {
+    return { ...cutOffReply(text, toolUseBlocks.map((b: any) => b.name)), usage };
+  }
+
+  // Check for tool use
   if (toolUseBlocks.length > 0) {
     // Normalize to OpenAI tool_calls format so agentLoop doesn't need to change.
     // Reverse any property renames applied by sanitizeSchema so the skill receives
@@ -225,14 +240,5 @@ function parseResponse(data: any, model: string, renameMaps?: Map<string, Record
     return { tool_calls, text: null, usage };
   }
 
-  // Current Claude models can decline a request (stop_reason "refusal"), often
-  // with no text; say so plainly instead of returning an empty reply.
-  if (data.stop_reason === "refusal") {
-    return { tool_calls: null, text: "The model declined this request.", usage };
-  }
-
-  // Extract text
-  const textBlocks = content.filter((b: any) => b.type === "text");
-  const text = textBlocks.map((b: any) => b.text).join("\n") || null;
   return { tool_calls: null, text, usage };
 }

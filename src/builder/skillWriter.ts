@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync, rmSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync, rmSync } from "fs";
 import { randomUUID } from "crypto";
 import path from "path";
 import ts from "typescript";
@@ -106,6 +106,34 @@ function compileIndex(source: string): string {
   return out.outputText;
 }
 
+export const NO_EXECUTE = "index.ts exports no execute function, so Wardyn could not run it.";
+
+/**
+ * True when index.ts has an export called `execute`, the function Wardyn calls.
+ * Read from the source without running it. `export *` counts, because what it
+ * brings in cannot be seen here.
+ */
+export function exportsExecute(source: string): boolean {
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.ES2022, true);
+  const binds = (name: ts.BindingName): boolean =>
+    ts.isIdentifier(name)
+      ? name.text === "execute"
+      : name.elements.some(e => !ts.isOmittedExpression(e) && binds(e.name));
+  return file.statements.some(s => {
+    if (ts.isExportDeclaration(s)) {
+      if (s.isTypeOnly) return false;
+      if (!s.exportClause) return true;
+      return ts.isNamedExports(s.exportClause)
+        ? s.exportClause.elements.some(e => !e.isTypeOnly && e.name.text === "execute")
+        : s.exportClause.name.text === "execute";
+    }
+    const flags = ts.canHaveModifiers(s) ? ts.getModifiers(s)?.map(m => m.kind) ?? [] : [];
+    if (!flags.includes(ts.SyntaxKind.ExportKeyword) || flags.includes(ts.SyntaxKind.DefaultKeyword)) return false;
+    if (ts.isFunctionDeclaration(s)) return s.name?.text === "execute";
+    return ts.isVariableStatement(s) && s.declarationList.declarations.some(d => binds(d.name));
+  });
+}
+
 /**
  * Install a skill into the folders Wardyn loads from. Call this only for a
  * skill that may run: one that was approved, or any when the queue is off.
@@ -118,6 +146,7 @@ export function writeSkill(result: BuilderResult): void {
 
   const files = skillFiles(result);
   const js = compileIndex(files[0].content);
+  if (!exportsExecute(files[0].content)) throw new Error(NO_EXECUTE);
 
   const skillDir = path.join(skillsDir(), result.name);
   mkdirSync(skillDir, { recursive: true });
@@ -141,17 +170,25 @@ export function writeSkill(result: BuilderResult): void {
   }
 }
 
+/**
+ * True when `root` has a folder with exactly this name. Compared against the
+ * folder listing, so "../x", "." or, on Windows, "EXEC_SKILL" and "exec_skill."
+ * (other spellings of the same folder) never match.
+ */
+function listsFolder(root: string, name: string): boolean {
+  if (!existsSync(root)) return false;
+  return readdirSync(root, { withFileTypes: true }).some(d => d.isDirectory() && d.name === name);
+}
+
 export function deleteSkill(name: string): void {
   if (isProtected(name)) {
     throw new Error(`Cannot delete protected skill: ${name}`);
   }
-  const skillDir = path.join(skillsDir(), name);
-  const distDir = path.join(distSkillsDir(), name);
-
-  // Allow deletion if skill exists in either location
-  if (!existsSync(skillDir) && !existsSync(distDir)) {
+  if (!listsFolder(skillsDir(), name) && !listsFolder(distSkillsDir(), name)) {
     throw new Error(`Skill "${name}" does not exist`);
   }
+  const skillDir = path.join(skillsDir(), name);
+  const distDir = path.join(distSkillsDir(), name);
 
   if (existsSync(skillDir)) {
     rmSync(skillDir, { recursive: true, force: true });

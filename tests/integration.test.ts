@@ -576,6 +576,49 @@ async function run() {
       assert.strictEqual(JSON.parse(await reminder.execute({ action: "list" })).count, 0);
     });
 
+    await test("a reminder is set for the time that was asked, or not at all", async () => {
+      const DAY = 24 * 60 * MIN;
+      for (const [text, ms] of [
+        ["30m", 30 * MIN], ["2h", 120 * MIN], ["1d", DAY], ["3h30m", 210 * MIN], ["90s", 1.5 * MIN], ["10", 10 * MIN],
+        ["1 week", 7 * DAY], ["2 weeks", 14 * DAY], ["2w", 14 * DAY], ["1.5h", 90 * MIN], ["0.5 hours", 30 * MIN],
+        ["an hour", 60 * MIN], ["in 5 minutes", 5 * MIN], ["5 minutes from now", 5 * MIN],
+        ["1 hour and 30 minutes", 90 * MIN], ["1 day, 2 hours", DAY + 120 * MIN], ["a week and a day", 8 * DAY],
+      ] as const) assert.strictEqual(reminder.parseDuration(text), ms, text);
+      const count = async () => JSON.parse(await reminder.execute({ action: "list" })).count;
+      const before = await count();
+      for (const text of ["1 month", "1h30", "-5m", "tomorrow", "1 week and", "2 fortnights", "5ms", "1,5h", "0m", "99999999999d", "half an hour"]) {
+        const r = JSON.parse(await reminder.execute({ action: "set", message: "x", dueIn: text }));
+        assert.strictEqual(r.status, "error", text);
+        assert.match(r.error, /no reminder was set/);
+      }
+      assert.strictEqual(await count(), before);
+    });
+
+    await test("a cron job for a skill that is not installed is refused; a new skill is known at once", async () => {
+      const dir = path.join(tmp, "dist", "skills");
+      fsMod.mkdirSync(path.join(dir, "real_skill"), { recursive: true });
+      process.chdir(tmp);
+      try {
+        const make = async (skillName: string) => JSON.parse(await cron.execute({
+          action: "create", name: skillName, schedule: "@daily", taskType: "skill_call", skillName }));
+        assert.match((await make("no_such_skill")).error, /Unknown skill: "no_such_skill"/);
+        const made = await make("real_skill");
+        assert.strictEqual(made.status, "ok");
+        assert.strictEqual((await make("later_skill")).status, "error");
+        fsMod.mkdirSync(path.join(dir, "later_skill"));
+        const later = await make("later_skill");
+        assert.strictEqual(later.status, "ok");
+        for (const m of [made, later]) await cron.execute({ action: "delete", id: m.job.id });
+      } finally { process.chdir(home); }
+      // A job saved earlier, whose skill is gone: the run says so and asks no model.
+      clear();
+      await runScheduledChecks([], () => { throw new Error("the model was asked"); }, {
+        checkDueJobs: async () => [{ id: "t", name: "old", taskType: "skill_call", skillName: "no_such_skill" }] as any,
+      });
+      assert.match(runs()[0].error, /"no_such_skill" is not installed/);
+      clear();
+    });
+
     await test("a pile of old reminders makes one entry that lists them all", async () => {
       clear();
       for (let i = 0; i < 30; i++) await reminder.execute({ action: "set", message: `old ${i}`, dueIn: "1m" });

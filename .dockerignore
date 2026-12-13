@@ -17,7 +17,9 @@ uploads
 output
 sessions
 backups
-memory
+memory/*
+!memory/SOUL.example.md
+!memory/STRATEGIST.md
 skills_pending
 sandbox
 

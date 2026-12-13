@@ -264,6 +264,7 @@ function showProgress() {
   steps.forEach((id, i) => {
     const el = document.getElementById(id);
     el.className = 'progress-step';
+    el.style.color = '';
     el.innerHTML = stepLabels[i];
   });
 }
@@ -292,7 +293,8 @@ function finalizeProgress(skill) {
   const validationPassed = skill?.success || (skill?.smokeTest != null);
   const hasSmokeTest = !!skill?.smokeTest;
   const smokePassed = skill?.smokeTest?.passed;
-  const allPassed = skill?.success && (!hasSmokeTest || smokePassed);
+  const notTested = !!skill?.smokeTest?.notTested;
+  const allPassed = skill?.success && (!hasSmokeTest || smokePassed || notTested);
   const attempts = skill?.attempts || 1;
   const hadRetries = attempts > 1;
 
@@ -330,6 +332,10 @@ function finalizeProgress(skill) {
   } else if (smokePassed) {
     smokeEl.className = 'progress-step done';
     smokeEl.innerHTML = '&#10003; ' + stepLabels[3];
+  } else if (notTested) {
+    smokeEl.className = 'progress-step';
+    smokeEl.style.color = '#fbbf24';
+    smokeEl.innerHTML = '&#9888; Not tested (needs something the test run does not have)';
   } else if (skill?.smokeTest?.softFail) {
     smokeEl.className = 'progress-step';
     smokeEl.style.color = '#fbbf24';
@@ -412,7 +418,9 @@ async function buildSkill(overwrite) {
     finalizeProgress(skill);
 
     if (j.ok && skill?.success) {
-      const retryNote = (skill.attempts > 1) ? ` (fixed after ${skill.attempts} attempts)` : '';
+      const test = skill.smokeTest;
+      const retryNote = (skill.attempts > 1 ? ` after ${skill.attempts} attempts` : '')
+        + (test && !test.passed ? (test.notTested ? ', but not tested' : ', but its test run did not pass') : '');
       buildMsg.textContent = j.requiresApproval
         ? `Skill "${skill.name}" built in ${skill.language}${retryNote}. It is not installed yet: review it on the Approvals page.`
         : `Skill "${skill.name}" built successfully in ${skill.language}!${retryNote}`;
@@ -460,15 +468,15 @@ function showCodePreview(skill) {
     smokeSection.style.display = 'block';
     const st = skill.smokeTest;
     const statusEl = document.getElementById('smokeTestStatus');
-    const isWarning = !st.passed && st.softFail;
-    statusEl.textContent = st.passed ? 'PASSED' : (isWarning ? 'WARNING' : 'FAILED');
+    const isWarning = !st.passed && (st.softFail || st.notTested);
+    statusEl.textContent = st.passed ? 'PASSED' : (st.notTested ? 'NOT TESTED' : (isWarning ? 'WARNING' : 'FAILED'));
     statusEl.style.background = st.passed ? '#166534' : (isWarning ? '#92400e' : '#991b1b');
     statusEl.style.color = st.passed ? '#4ade80' : (isWarning ? '#fbbf24' : '#fca5a5');
 
     const outEl = document.getElementById('smokeTestOutput');
     outEl.textContent = st.passed
       ? (st.output || '(no output)')
-      : (st.error || st.output || '(no output)');
+      : (st.notTested || st.error || st.output || '(no output)');
     outEl.className = 'validation ' + (st.passed ? 'ok' : 'err');
 
     document.getElementById('smokeTestDuration').textContent =

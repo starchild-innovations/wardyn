@@ -255,6 +255,8 @@ function parseResponse(text: string): any {
   return JSON.parse(cleaned);
 }
 
+const CUT_OFF = "The model's reply was cut off before the skill was complete, so nothing was built. Ask for a smaller skill.";
+
 export async function generate(request: BuilderRequest, apiKey: string, userTestArgs?: Record<string, unknown>): Promise<BuilderResult> {
   const languageHint = request.language && request.language !== "auto"
     ? `\n\nThe user has requested the skill be written in ${request.language}. Honor this choice.`
@@ -275,6 +277,7 @@ Use these EXACT key names as your skill's parameter names so they map directly. 
     apiKey
   );
 
+  if (response.truncated) throw new Error(CUT_OFF);
   if (!response.text) {
     throw new Error("Builder agent returned empty response");
   }
@@ -384,6 +387,7 @@ Fix the code to resolve this error. Return the corrected skill in the same JSON 
     apiKey
   );
 
+  if (response.truncated) throw new Error(CUT_OFF);
   if (!response.text) {
     throw new Error("Builder agent returned empty response on retry");
   }
@@ -544,7 +548,7 @@ export async function buildSkill(
 
       // If validation failed, retry with error context
       if (!validation.valid) {
-        if (attempt <= MAX_RETRIES) {
+        if (attempt <= MAX_RETRIES && !validation.unavailable) {
           result.retryLog!.push(`Attempt ${attempt}: validation failed — ${validation.output.slice(0, 200)}`);
           try {
             const fixed = await regenerate(
@@ -573,6 +577,11 @@ export async function buildSkill(
       } catch (err: any) {
         result.smokeTest = { passed: false, output: "", error: err.message, duration: 0 };
       }
+
+      // The skill needs something the test run does not have, as Wardyn's own
+      // instructions for keys and web requests lead to. Another attempt would
+      // only make the model rewrite code that may well be right.
+      if (result.smokeTest?.notTested) break;
 
       // If smoke test failed with a network/external-resource error, treat as soft pass
       // The code itself is likely correct — the test data just couldn't reach the resource

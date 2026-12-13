@@ -1,4 +1,4 @@
-import { promises as fs } from "fs";
+import { existsSync, promises as fs, readdirSync } from "fs";
 import path from "path";
 import crypto from "crypto";
 
@@ -80,24 +80,17 @@ const SHORTHANDS: Record<string, string> = {
   "@midnight": "0 0 * * *",
 };
 
-// Known skill names — loaded lazily on first create with taskType=skill_call
-let knownSkills: Set<string> | null = null;
-
+// The installed skills, read from the folder the server loads them from (see
+// src/skills/loader.ts). Read each time: a skill can be approved while Wardyn runs.
 function getKnownSkills(): Set<string> {
-  if (knownSkills) return knownSkills;
+  const distSkills = path.join(process.cwd(), "dist", "skills");
+  const root = process.env.SKILLS_ROOT && existsSync(process.env.SKILLS_ROOT) ? process.env.SKILLS_ROOT
+    : existsSync(distSkills) ? distSkills : path.join(process.cwd(), "skills");
   try {
-    const distSkills = path.join(process.cwd(), "dist", "skills");
-    const srcSkills = path.join(process.cwd(), "skills");
-    const { readdirSync, existsSync } = require("fs");
-    const root = existsSync(distSkills) ? distSkills : srcSkills;
-    const dirs = readdirSync(root, { withFileTypes: true })
-      .filter((d: any) => d.isDirectory())
-      .map((d: any) => d.name);
-    knownSkills = new Set(dirs);
+    return new Set(readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name));
   } catch {
-    knownSkills = new Set();
+    throw new Error("Could not read the list of installed skills, so the job was not created.");
   }
-  return knownSkills;
 }
 
 /* ────────────────────── atomic persistence ────────────────────── */
@@ -341,7 +334,7 @@ async function handleCreate(args: any, start: number): Promise<string> {
   if (taskType === "skill_call") {
     if (!skillName) throw new Error("skillName is required when taskType is skill_call");
     const skills = getKnownSkills();
-    if (skills.size > 0 && !skills.has(skillName)) {
+    if (!skills.has(skillName)) {
       throw new Error(`Unknown skill: "${skillName}". Available: ${[...skills].sort().join(", ")}`);
     }
   }

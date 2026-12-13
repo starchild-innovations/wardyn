@@ -9,7 +9,7 @@
 import { existsSync, writeFileSync, mkdirSync, rmSync } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
-import type { BuilderResult } from "../builder/types.js";
+import type { BuilderResult, SmokeTestResult } from "../builder/types.js";
 import { writeSkill, skillFiles, skillExists, isPlainSkillName, type SkillFile } from "../builder/skillWriter.js";
 import type { ASTWarning } from "./astAnalyzer.js";
 import { getDb } from "../db.js";
@@ -40,6 +40,8 @@ export interface ApprovalRequest {
   rejectReason?: string;
   astWarnings?: ASTWarning[];
   validationOutput?: string;
+  /** How the test run of a build went. Absent when it was not test-run. */
+  smokeTest?: SmokeTestResult;
 }
 
 /* ───────── Helpers ───────── */
@@ -72,6 +74,7 @@ function rowToApproval(r: any): ApprovalRequest {
     rejectReason: r.reject_reason ?? undefined,
     astWarnings: r.ast_warnings ? JSON.parse(r.ast_warnings) : undefined,
     validationOutput: r.validation_output ?? undefined,
+    smokeTest: r.smoke_test ? JSON.parse(r.smoke_test) : undefined,
   };
 }
 
@@ -124,8 +127,8 @@ export function submitForApproval(
   db.prepare(`
     INSERT INTO approvals
       (id, type, skill_name, language, description, code, wrapper_code, skill_md,
-       parameters, secrets, sample_args, author, requested_at, status, ast_warnings, validation_output)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+       parameters, secrets, sample_args, author, requested_at, status, ast_warnings, validation_output, smoke_test)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
   `).run(
     id, type, result.name, result.language, result.description, result.code,
     result.wrapperCode ?? null, result.skillMd,
@@ -134,6 +137,7 @@ export function submitForApproval(
     author ?? null, now,
     notes.length > 0 ? JSON.stringify(notes) : null,
     result.validationOutput ?? null,
+    result.smokeTest ? JSON.stringify(result.smokeTest) : null,
   );
 
   return rowToApproval(

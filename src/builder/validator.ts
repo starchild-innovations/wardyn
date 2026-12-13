@@ -1,9 +1,9 @@
 import { spawn } from "child_process";
-import { writeFileSync, unlinkSync } from "fs";
+import { createRequire } from "module";
 import path from "path";
 import type { ValidationResult } from "./types.js";
 
-const SANDBOX_DIR = path.join(process.cwd(), "sandbox");
+const TSC = createRequire(import.meta.url).resolve("typescript/lib/tsc.js");
 const TIMEOUT_MS = 30_000;
 
 /** Check the skill files in `skillDir` (a build folder, see stageSkill). */
@@ -23,40 +23,32 @@ export async function validate(skillDir: string, language: string): Promise<Vali
   }
 }
 
+/** Run with this Node, not through npx: no shell, so any install path works. */
 function validateTypeScript(skillDir: string): Promise<ValidationResult> {
   const indexPath = path.join(skillDir, "index.ts");
-  return runCommand("npx", [
-    "tsc", "--noEmit", "--esModuleInterop",
+  return runCommand(process.execPath, [
+    TSC, "--noEmit", "--esModuleInterop",
     "--module", "nodenext", "--moduleResolution", "nodenext",
     "--target", "ES2022", "--skipLibCheck",
     indexPath,
   ]);
 }
 
-/**
- * Validate Python by writing a temp script that does ast.parse.
- * This avoids shell quoting issues with `python3 -c "..."` on Windows.
- */
-function validatePython(filePath: string): Promise<ValidationResult> {
-  const tmpScript = path.join(SANDBOX_DIR, `_validate_${Date.now()}.py`);
-  // Use forward slashes in the path to avoid Python string escaping issues
-  const safeFilePath = filePath.replace(/\\/g, "/");
-  writeFileSync(tmpScript, `
+// Reads the file as bytes, so Python applies its own source-encoding rules.
+const PYTHON_CHECK = `
 import ast, sys
 try:
-    with open("${safeFilePath}", "r") as f:
+    with open(sys.argv[1], "rb") as f:
         ast.parse(f.read())
     print("Syntax OK")
-except SyntaxError as e:
-    print(f"SyntaxError: {e}", file=sys.stderr)
+except (SyntaxError, ValueError) as e:
+    print(f"{type(e).__name__}: {e}", file=sys.stderr)
     sys.exit(1)
-`, "utf8");
+`;
 
-  return runCommand(
-    process.platform === "win32" ? "python" : "python3",
-    [tmpScript],
-    tmpScript
-  );
+/** Parse the file without running it. */
+function validatePython(filePath: string): Promise<ValidationResult> {
+  return runCommand(process.platform === "win32" ? "python" : "python3", ["-I", "-c", PYTHON_CHECK, filePath]);
 }
 
 function validateGo(filePath: string): Promise<ValidationResult> {
@@ -68,13 +60,12 @@ function validateCpp(filePath: string): Promise<ValidationResult> {
   return runCommand("g++", ["-fsyntax-only", filePath]);
 }
 
-function runCommand(cmd: string, args: string[], cleanupFile?: string): Promise<ValidationResult> {
+function runCommand(cmd: string, args: string[]): Promise<ValidationResult> {
   return new Promise((resolve) => {
     const proc = spawn(cmd, args, {
       cwd: process.cwd(),
       timeout: TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
-      shell: process.platform === "win32",
     });
 
     let stdout = "";
@@ -84,18 +75,15 @@ function runCommand(cmd: string, args: string[], cleanupFile?: string): Promise<
     proc.stderr.on("data", (d: Buffer) => { stderr += d.toString(); });
 
     proc.on("close", (code) => {
-      if (cleanupFile) {
-        try { unlinkSync(cleanupFile); } catch {}
-      }
       const output = (stdout + "\n" + stderr).trim();
       resolve({ valid: code === 0, output: output || (code === 0 ? "Validation passed" : `Exit code ${code}`) });
     });
 
     proc.on("error", (err) => {
-      if (cleanupFile) {
-        try { unlinkSync(cleanupFile); } catch {}
-      }
-      resolve({ valid: false, output: `Command not found or failed: ${err.message}. Is ${cmd} installed?` });
+      resolve({
+        valid: false, unavailable: true,
+        output: `Command not found or failed: ${err.message}. Is ${cmd} installed?`,
+      });
     });
   });
 }

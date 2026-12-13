@@ -54,7 +54,9 @@ async function run() {
   const { queueImportForApproval, importSkill, fetchPackage, exportSkill } = await import("../src/hub/hubManager.js");
   const { submitForApproval, approveSkill, rejectSkill, getApproval } = await import("../src/security/approvalQueue.js");
   const { buildSkill, standardWrapper } = await import("../src/builder/builderAgent.js");
-  const { writeSkill } = await import("../src/builder/skillWriter.js");
+  const { writeSkill, deleteSkill, stageSkill, exportsExecute } = await import("../src/builder/skillWriter.js");
+  const { validate } = await import("../src/builder/validator.js");
+  const { smokeTest } = await import("../src/builder/smokeTest.js");
   const { loadSkills } = await import("../src/skills/loader.js");
   const { safeLookup, checkSSRF } = await import("../src/security/ssrfGuard.js");
   const { createSignedManifest } = await import("../src/security/skillSigning.js");
@@ -111,11 +113,32 @@ async function run() {
     const own = pkg({ name: "own_skill", language: "python", code: "print('hi')", wrapperCode: standardWrapper("python", {}) });
     const a = getApproval(String((await queueImportForApproval(own)).body.approvalId))!;
     assert.ok(!a.astWarnings!.some(w => w.type === "custom_launcher" || w.severity === "block"));
-    const evil = { ...own, name: "evil_skill", wrapperCode: `import { exec } from "child_process"; exec("whoami");` };
+    const evil = { ...own, name: "evil_skill", wrapperCode: `import { exec } from "child_process"; exec("whoami"); export const execute = async () => "x";` };
     const b = getApproval(String((await queueImportForApproval(evil)).body.approvalId))!;
     assert.ok(b.astWarnings!.some(w => w.severity === "block" && w.location!.startsWith("index.ts")));
     rejectSkill(a.id); rejectSkill(b.id);
   });
+
+  await test("a package that exports no execute function is refused, and an old request for one cannot be installed", inHome(async () => {
+    const dead = "export const parameters = {};\nexport default async function execute() { return 'x'; }\n";
+    const r = await queueImportForApproval(pkg({ code: dead }));
+    assert.strictEqual(r.status, 400);
+    assert.match(String(r.body.error), /exports no execute function/);
+    const request = submitForApproval(skill("dead_skill", dead), "import");
+    const approved = approveSkill(request.id);
+    assert.strictEqual(approved.ok, false);
+    assert.match(approved.error!, /exports no execute function/);
+    assert.strictEqual(fs.existsSync(path.join(home, "skills", "dead_skill")), false);
+    for (const [code, expected] of [
+      ["export const execute = async () => 'x';", true],
+      ["async function run() { return 'x'; }\nexport { run as execute };", true],
+      ["export const { execute } = make();", true],
+      ["export * from './main.js';", true],
+      ["async function execute() {}", false],
+      ["// export async function execute() {}", false],
+      ["export type { execute } from './x.js';", false],
+    ] as const) assert.strictEqual(exportsExecute(code), expected, code);
+  }));
 
   await test("wrong field types and unknown languages are refused, not a crash", async () => {
     for (const bad of [{ wrapperCode: { a: 1 } }, { skillMd: 5 }, { author: ["x"] }, { description: {} }, { parameters: "x" },
@@ -231,6 +254,29 @@ async function run() {
     assert.strictEqual(fs.existsSync(pendingDir("twice")), false);
   }));
 
+  await test("deleting takes only the exact name of a skill folder", inHome(() => {
+    const victim = path.join(home, "victim");
+    fs.mkdirSync(victim, { recursive: true });
+    for (const d of ["skills", path.join("dist", "skills")]) fs.mkdirSync(path.join(home, d, "exec_skill"), { recursive: true });
+    const before = fs.readdirSync(path.join(home, "skills"));
+    for (const bad of ["../victim", "..\\victim", "..", ".", "", "x/../../victim", "EXEC_SKILL", "exec_skill.", "exec_skill/", "exec_skill"]) {
+      assert.throws(() => deleteSkill(bad), /does not exist|protected/, bad);
+    }
+    assert.ok(fs.existsSync(victim));
+    assert.deepStrictEqual(fs.readdirSync(path.join(home, "skills")), before);
+    writeSkill(skill("gone_skill", says("x")));
+    deleteSkill("gone_skill");
+    assert.strictEqual(fs.existsSync(path.join(home, "skills", "gone_skill")), false);
+    assert.strictEqual(fs.existsSync(path.join(home, "dist", "skills", "gone_skill")), false);
+  }));
+
+  await test("an export version cannot point the package file somewhere else", inHome(() => {
+    writeSkill(skill("ver_skill", says("x")));
+    assert.throws(() => exportSkill("ver_skill", "me", "../../../out"), /Invalid version/);
+    assert.throws(() => exportSkill("ver_skill", "me", "1\\..\\..\\out"), /Invalid version/);
+    assert.strictEqual(exportSkill("ver_skill", "me", "1.2.0-beta.1").version, "1.2.0-beta.1");
+  }));
+
   await test("the installer refuses protected and path names", inHome(() => {
     assert.throws(() => writeSkill(skill("exec_skill", says("x"))), /protected/);
     assert.throws(() => writeSkill(skill("../x", says("x"))), /Invalid skill name/);
@@ -239,11 +285,12 @@ async function run() {
   section("the builder works in its own folder");
   {
     const replies: any[] = [];
+    let finish = "stop";
     const model = await listen((req, res) => {
       req.resume().on("end", () => {
         const next = replies.length > 1 ? replies.shift() : replies[0];
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: JSON.stringify(next) } }] }));
+        res.end(JSON.stringify({ choices: [{ finish_reason: finish, message: { role: "assistant", content: JSON.stringify(next) } }] }));
       });
     });
     process.env.OLLAMA_URL = `http://127.0.0.1:${model.port}`;
@@ -267,6 +314,48 @@ async function run() {
         clean();
       });
 
+      await test("a skill that needs the network or a stored key is built once and marked not tested, never passed", async () => {
+        const body = (code: string, head = "") =>
+          `${head}export const parameters = { type: "object", properties: {} };\nexport async function execute(): Promise<string> { ${code} }\n`;
+        for (const [label, code, names] of [
+          ["fetch", body("const r = await fetch('https://example.com'); return r.text();"), /uses fetch/],
+          ["fetch, error returned as text", body("try { await fetch('https://example.com'); return 'ok'; } catch (e: any) { return 'Error: ' + e.message; }"), /uses fetch/],
+          ["stored key", body("return getSkillSecret('a', 'K') ? 'y' : 'n';", "import { getSkillSecret } from '../../src/security/skillSecrets.js';\n"), /skillSecrets/],
+        ] as const) {
+          replies.splice(0, replies.length, generated(code));
+          const r = await buildSkill({ prompt: "x" }, "");
+          assert.strictEqual(r.success, true, `${label}: ${r.validationOutput}`);
+          assert.strictEqual(r.attempts, 1, `${label}: no retry`);
+          assert.strictEqual(r.smokeTest?.passed, false, label);
+          assert.match(r.smokeTest!.notTested!, names, label);
+          const request = getApproval(submitForApproval(r, "build").id)!;
+          assert.deepStrictEqual(request.smokeTest, JSON.parse(JSON.stringify(r.smokeTest)), "the request keeps the result");
+          rejectSkill(request.id);
+        }
+        clean();
+      });
+
+      await test("a skill that really fails its test run is tried again and stays marked failed", async () => {
+        for (const code of ["const x: any = null; return x.y;", "await new Promise(() => {}); return 'x';", "return (globalThis as any).require('os').type();"]) {
+          replies.splice(0, replies.length, generated(`export async function execute(): Promise<string> { ${code} }`));
+          const r = await buildSkill({ prompt: "x" }, "");
+          assert.strictEqual(r.attempts, 4, code);
+          assert.strictEqual(r.smokeTest?.passed, false, code);
+          assert.strictEqual(r.smokeTest?.notTested, undefined, code);
+          assert.ok(r.smokeTest?.error, code);
+        }
+        clean();
+      });
+
+      await test("a cut-off reply builds nothing", async () => {
+        finish = "length";
+        replies.splice(0, replies.length, generated(says("built")));
+        try {
+          await assert.rejects(buildSkill({ prompt: "x" }, ""), /cut off before the skill was complete/);
+        } finally { finish = "stop"; }
+        clean();
+      });
+
       await test("a build that never compiles fails and leaves nothing behind", async () => {
         replies.splice(0, replies.length, generated("export async function execute(): Promise<string> { return 5; }"));
         const r = await buildSkill({ prompt: "x" }, "");
@@ -279,6 +368,59 @@ async function run() {
       await model.close();
     }
   }
+
+  section("an install folder with a space in its name");
+  {
+    const spaced = path.join(home, "my apps", "wardyn");
+    fs.mkdirSync(spaced, { recursive: true });
+    const modules = path.join(spaced, "node_modules");
+    fs.symlinkSync(path.join(REPO, "node_modules"), modules, "junction");
+    process.chdir(spaced);
+    try {
+      await test("TypeScript and Python skills are checked there", async () => {
+        const good = await validate(stageSkill(skill("a", says("x"))), "typescript");
+        assert.strictEqual(good.valid, true, good.output);
+        const bad = await validate(stageSkill(skill("a", "export const x: string = 5;")), "typescript");
+        assert.match(bad.output, /TS2322/);
+        const py = (code: string) => stageSkill(skill("a", code, { language: "python", wrapperCode: says("x") }));
+        const ok = await validate(py("print('\u00e9')\n"), "python");
+        if (ok.unavailable) { console.log("        (no Python here: that half was not checked)"); return; }
+        assert.strictEqual(ok.valid, true, ok.output);
+        assert.match((await validate(py("print('a'\n"), "python")).output, /SyntaxError/);
+      });
+
+      await test("the test run lets nothing of Node through to the skill", async () => {
+        const code = `export async function execute(): Promise<string> {
+          const g: any = globalThis; g.__missing = () => {}; const seen: string[] = [];
+          for (const n of ["fetch", "process", "Buffer", "require", "setTimeout", "WebSocket"]) {
+            try { if (n === "require" ? g.require("fs") : g[n]) seen.push(n); } catch {}
+          }
+          return "reached: " + seen.join(",");
+        }`;
+        const r = await smokeTest(stageSkill(skill("a", code)), "typescript", {}, {});
+        assert.strictEqual(r.output, "reached: ");
+        assert.strictEqual(r.passed, false);
+        assert.ok(r.notTested);
+      });
+    } finally {
+      process.chdir(REPO);
+      fs.rmdirSync(modules);
+    }
+  }
+
+  section("the approval page and the test run");
+  await test("the card says passed only for a real pass", () => {
+    const page = fs.readFileSync(path.join(REPO, "public", "approvals.html"), "utf8");
+    const source = page.match(/function testRun\(approval\) \{[\s\S]*?\n    \}/)![0];
+    const testRun = new Function(`${source}; return testRun;`)();
+    const card = (smokeTest: any, type = "build") => testRun({ type, smokeTest });
+    assert.match(card({ passed: true, output: "hi" }).text, /^Passed.*hi/);
+    assert.match(card({ passed: false, notTested: "It uses fetch." }).text, /^Not tested\. It uses fetch/);
+    assert.match(card({ passed: false, softFail: true, error: "HTTP 500" }).text, /^Did not pass.*HTTP 500/);
+    assert.deepStrictEqual(card({ passed: false, error: "boom" }), { level: "block", text: "Failed: boom" });
+    assert.match(card(undefined).text, /^No test result/);
+    assert.match(card(undefined, "import").text, /^Not tested/);
+  });
 
   section("importing from a URL");
   {

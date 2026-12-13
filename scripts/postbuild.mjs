@@ -10,6 +10,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, "..");
 
 async function copyAssets(src, dst, exts) {
+  // The Docker image is built without the desktop app's folder.
+  try {
+    await fs.access(src);
+  } catch {
+    console.log(`  skipped ${path.relative(REPO, src)} (not here)`);
+    return;
+  }
   await fs.mkdir(dst, { recursive: true });
   for (const entry of await fs.readdir(src, { withFileTypes: true })) {
     if (!entry.isFile()) continue;

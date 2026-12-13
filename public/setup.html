@@ -142,15 +142,15 @@
       <h2>Memory & Soul</h2>
       <div class="row">
         <div>
-          <label>MEMORY.md</label>
-          <textarea id="memory" rows="12"></textarea>
+          <label for="memory">MEMORY.md</label>
+          <textarea id="memory" rows="12" disabled></textarea>
         </div>
         <div>
-          <label>SOUL.md</label>
-          <textarea id="soul" rows="12"></textarea>
+          <label for="soul">SOUL.md</label>
+          <textarea id="soul" rows="12" disabled></textarea>
         </div>
       </div>
-      <button id="saveMemory">Save Memory Files</button>
+      <button id="saveMemory" disabled>Save Memory Files</button>
       <p class="msg" id="memMsg"></p>
     </section>
 
@@ -486,13 +486,22 @@ async function fetchProvider() {
 
 // --- Memory ---
 async function loadMemory() {
+  // Saving writes both boxes, so it is only possible once both were read.
+  // Otherwise an empty box would replace a file that has something in it.
   try {
     const r = await fetch('/api/memory', { headers: authHeaders() });
     const j = await r.json();
-    if (j.memory !== undefined) document.getElementById('memory').value = j.memory;
-    if (j.soul !== undefined) document.getElementById('soul').value = j.soul;
+    if (!r.ok || typeof j.memory !== 'string' || typeof j.soul !== 'string') {
+      throw new Error(j.error || ('HTTP ' + r.status));
+    }
+    for (const id of ['memory', 'soul']) {
+      document.getElementById(id).value = j[id];
+      document.getElementById(id).disabled = false;
+    }
+    document.getElementById('saveMemory').disabled = false;
   } catch (e) {
-    document.getElementById('memMsg').textContent = 'Load error: ' + e;
+    document.getElementById('memMsg').textContent =
+      'Could not load these files: ' + (e.message || e) + ' Saving is off so they are not overwritten. Reload the page to try again.';
     document.getElementById('memMsg').className = 'msg err';
   }
 }

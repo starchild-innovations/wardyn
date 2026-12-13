@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "fs";
 import { createHash } from "crypto";
 import path from "path";
 import type { ClawPackage, HubRegistryEntry } from "./hubTypes.js";
-import { writeSkill, stageSkill, removeStage, isProtected, sanitizeName, isPlainSkillName } from "../builder/skillWriter.js";
+import { writeSkill, stageSkill, removeStage, isProtected, sanitizeName, isPlainSkillName, exportsExecute, NO_EXECUTE } from "../builder/skillWriter.js";
 import { standardWrapper } from "../builder/builderAgent.js";
 import { submitForApproval } from "../security/approvalQueue.js";
 import { assertSafe } from "../security/safetySpine.js";
@@ -33,9 +33,16 @@ function detectLanguage(skillDir: string): string {
   return "typescript";
 }
 
+/** A package file directly inside the hub folder, whatever the stored name says. */
+const packagePath = (fileName: string) => path.join(HUB_DIR, path.basename(fileName));
+
 export function exportSkill(skillName: string, author: string, version = "1.0.0"): ClawPackage {
   const name = sanitizeName(skillName);
   if (!name) throw new Error("Invalid skill name");
+  // The version becomes part of the file name.
+  if (typeof version !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,49}$/.test(version)) {
+    throw new Error("Invalid version: use letters, digits, dots, plus signs, underscores and dashes (for example 1.0.0).");
+  }
   if (isProtected(name)) throw new Error(`Cannot export protected skill: ${name}`);
 
   const skillDir = path.join(process.cwd(), "skills", name);
@@ -142,6 +149,8 @@ export function checkPackage(pkg: any): { error?: string; notes: ASTWarning[] } 
   if (language !== "typescript" && !pkg.wrapperCode) {
     return refuse(`This ${language} package has no launcher (wrapperCode), so it cannot run.`);
   }
+
+  if (!exportsExecute(pkg.wrapperCode || pkg.code)) return refuse(`This package cannot run: ${NO_EXECUTE}`);
 
   if (pkg.checksum != null && pkg.checksum !== "") {
     if (pkg.checksum !== computeChecksum(pkg.code)) {
@@ -253,6 +262,9 @@ export async function importSkill(
 
     if (runSmokeTestFlag && pkg.sampleArgs) {
       const smoke = await smokeTest(stage, pkg.language, pkg.parameters ?? {}, pkg.sampleArgs);
+      if (smoke.notTested) {
+        return { success: false, error: `Not installed, because it could not be tested: ${smoke.notTested} To install it anyway, import it without the test.` };
+      }
       if (!smoke.passed && !smoke.softFail) {
         return { success: false, error: `Smoke test failed: ${smoke.error || smoke.output}` };
       }
@@ -341,7 +353,7 @@ export function getPackage(name: string): ClawPackage | null {
   const entry = db.prepare("SELECT file_name FROM hub_packages WHERE name = ?").get(name) as any;
   if (!entry) return null;
 
-  const filePath = path.join(HUB_DIR, entry.file_name);
+  const filePath = packagePath(entry.file_name);
   if (!existsSync(filePath)) return null;
 
   try {
@@ -356,7 +368,7 @@ export function deletePackage(name: string): void {
   const entry = db.prepare("SELECT file_name FROM hub_packages WHERE name = ?").get(name) as any;
   if (!entry) throw new Error(`Package "${name}" not found in registry`);
 
-  const filePath = path.join(HUB_DIR, entry.file_name);
+  const filePath = packagePath(entry.file_name);
   if (existsSync(filePath)) rmSync(filePath);
 
   db.prepare("DELETE FROM hub_packages WHERE name = ?").run(name);

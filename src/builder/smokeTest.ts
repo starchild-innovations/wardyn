@@ -28,12 +28,19 @@ export async function smokeTest(
   let result: SmokeTestResult;
   try {
     switch (language) {
-      case "typescript":
-        result = await smokeTestTS(skillDir, sampleArgs, start);
+      case "typescript": {
+        const missing = new Set<string>();
+        result = await smokeTestTS(skillDir, sampleArgs, start, missing).catch((err: any) => (
+          { passed: false, output: "", error: String(err?.message ?? err), duration: Date.now() - start }
+        ));
+        // Whatever it returned, it was not really tried.
+        if (missing.size > 0) return { ...result, passed: false, notTested: whatIsMissing(missing) };
         break;
+      }
       case "python":
         result = await smokeTestSubprocess(
-          "python3", ["-I", path.join(skillDir, "main.py")],
+          // The same command the launcher uses
+          process.platform === "win32" ? "python" : "python3", ["-I", path.join(skillDir, "main.py")],
           sampleArgs, start
         );
         break;
@@ -67,6 +74,38 @@ export async function smokeTest(
   return tagSoftFail(result);
 }
 
+/** Names a skill can use in Wardyn that the isolate does not have. */
+const NODE_GLOBALS = [...Object.getOwnPropertyNames(globalThis), "fetch", "WebSocket", "Buffer", "process", "global"];
+
+/**
+ * Put a stand-in for each missing name in the isolate. Using one is noted and
+ * then fails, so the test run gains nothing, and a skill that catches the error
+ * and returns it as text is still known not to have been tested.
+ */
+const STAND_INS = `
+  ((names, imports, missing) => {
+    // Out of the skill's reach, so it cannot switch the notes off.
+    delete globalThis.__names; delete globalThis.__imports; delete globalThis.__missing;
+    for (const name of names) {
+      if (name in globalThis) continue;
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get() { missing(name); throw new ReferenceError(name + " is not available in the test run"); },
+      });
+    }
+    globalThis.require = (name) => {
+      if (!imports.has(name)) throw new ReferenceError("require is not defined (a skill is an ES module: use import)");
+      missing(name);
+      throw new Error("import of " + name + " is not available in the test run");
+    };
+  })(__names, new Set(__imports), __missing);
+`;
+
+function whatIsMissing(used: Set<string>): string {
+  const names = [...used].slice(0, 6).join(", ");
+  return `The skill uses ${names}${used.size > 6 ? ", ..." : ""}, which the test run does not have. It has no network, files, modules, timers or stored keys.`;
+}
+
 /**
  * TypeScript smoke test using isolated-vm.
  * Transpiles TS → JS, runs in a V8 isolate with no fs/net access.
@@ -74,7 +113,8 @@ export async function smokeTest(
 async function smokeTestTS(
   skillDir: string,
   sampleArgs: Record<string, unknown>,
-  startTime: number
+  startTime: number,
+  missing: Set<string>
 ): Promise<SmokeTestResult> {
   const indexPath = path.join(skillDir, "index.ts");
   const tsCode = readFileSync(indexPath, "utf8");
@@ -88,6 +128,10 @@ async function smokeTestTS(
       strict: false, // lenient for generated code
     },
   }).outputText;
+
+  // `import` becomes a require() call above. Wardyn loads skills as ES modules,
+  // which have no require of their own, so code that calls it by name is broken.
+  const imports = new Set(ts.preProcessFile(tsCode, true, false).importedFiles.map(f => f.fileName));
 
   // Create isolate with memory limit
   const isolate = new ivm.Isolate({ memoryLimit: 128 });
@@ -105,6 +149,11 @@ async function smokeTestTS(
 
     // Provide JSON globally (not available by default in isolate)
     await jail.set("__args", new ivm.ExternalCopy(sampleArgs).copyInto());
+
+    await jail.set("__names", new ivm.ExternalCopy(NODE_GLOBALS).copyInto());
+    await jail.set("__missing", new ivm.Callback((name: string) => { missing.add(name); }));
+    await jail.set("__imports", new ivm.ExternalCopy([...imports]).copyInto());
+    await (await isolate.compileScript(STAND_INS)).run(context);
 
     // Build the test script:
     // 1. Set up minimal console
@@ -175,11 +224,13 @@ async function runAsyncInIsolate(
 
   // Set up a resolver callback
   let resolvedValue = "";
+  let resolved = false;
   let rejected = false;
   let rejectedError = "";
 
   await jail.set("__resolve", new ivm.Callback((val: string) => {
     resolvedValue = val;
+    resolved = true;
   }));
   await jail.set("__reject", new ivm.Callback((err: string) => {
     rejected = true;
@@ -210,6 +261,7 @@ async function runAsyncInIsolate(
   if (rejected) {
     throw new Error(`Skill execute() rejected: ${rejectedError}`);
   }
+  if (!resolved) throw new Error("Skill execute() never finished: it waits for something that does not happen.");
 
   return resolvedValue || "(no output)";
 }

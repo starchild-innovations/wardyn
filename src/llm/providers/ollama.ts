@@ -2,6 +2,7 @@ import axios from "axios";
 import { readFileSync, existsSync } from "fs";
 import type { LLMProvider, CallPayload, LLMResponse } from "../types.js";
 import { paths } from "../../paths.js";
+import { readChatCompletion } from "../chatCompletion.js";
 
 const CONFIG_PATH = paths.config("ollama.json");
 
@@ -50,10 +51,6 @@ export const ollamaProvider: LLMProvider = {
       throw err;
     });
 
-    const choice = res.data.choices[0].message;
-    if (choice.tool_calls?.length) {
-      return { tool_calls: choice.tool_calls, text: null };
-    }
-    return { tool_calls: null, text: choice.content };
+    return readChatCompletion(res.data);
   }
 };

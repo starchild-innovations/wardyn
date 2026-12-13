@@ -89,7 +89,10 @@ but it always tries Ollama, which needs no key. So a prompt can reach a second p
 Wardyn's personal files are not tracked in git: `memory/SOUL.md` (the assistant's persona),
 `config/heartbeat.json` (heartbeat jobs), `config/cron_jobs.json`, `config/reminders.json` and `config/ollama.json`.
 On first boot it copies `memory/SOUL.example.md` and `config/heartbeat.example.json` into place
-(every heartbeat job starts switched off). Edit your copies freely; they stay on your machine.
+(every heartbeat job starts switched off), and, when `DATA_DIR` is a folder of its own, also
+`memory/MEMORY.md` and `memory/STRATEGIST.md`. Edit your copies freely; they stay on your machine.
+If `SOUL.md` was emptied by the Setup page of v0.1.10 or earlier, delete the empty file and restart
+to get the example back.
 
 ## Reminders and cron jobs
 
@@ -185,7 +188,7 @@ These steps are for a Linux server. On Windows or macOS, run Wardyn with Node as
 The container runs as uid 1001, so make the mounted folders writable for it first:
 
 ```bash
-sudo mkdir -p /srv/wardyn/data /srv/wardyn/config && sudo chown -R 1001:1001 /srv/wardyn
+sudo mkdir -p /srv/wardyn/data /srv/wardyn/config /srv/wardyn/memory && sudo chown -R 1001:1001 /srv/wardyn
 docker build -t wardyn -f docker/sandbox.dockerfile .
 docker run -d --name wardyn \
   -e API_TOKEN=... -e KEY_PASSPHRASE=... -e COOKIE_SECRET=... -e NODE_ENV=production \
@@ -193,8 +196,12 @@ docker run -d --name wardyn \
   -p 127.0.0.1:3000:3000 -p 127.0.0.1:3001:3001 \
   -v /srv/wardyn/data:/app/data \
   -v /srv/wardyn/config:/app/config \
+  -v /srv/wardyn/memory:/app/memory \
   wardyn
 ```
+
+The image holds the example persona, not your own `MEMORY.md` or `SOUL.md`. The memory notes start
+empty; add them on the Setup page.
 
 ## Rollback
 
@@ -346,7 +353,10 @@ Features that matter for single-operator production use:
   Approvals page, which shows every file it would install. Builds are
   checked in a folder under `sandbox/`; nothing is written to `skills/`
   until you approve it, and rejecting a new version leaves the installed one
-  alone. An imported package with a wrong checksum or signature is refused,
+  alone. Each request says how its test run went. The test run for a
+  TypeScript skill has no network, files, modules or stored keys, so a skill
+  that needs any of those is marked "not tested". Imported packages are not
+  test-run. An imported package with a wrong checksum or signature is refused,
   and a missing one is shown to you. A valid signature means the package was
   not changed after signing, not that its author can be trusted: read the
   code, because an approved skill runs with Wardyn's access to your

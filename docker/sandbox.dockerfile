@@ -31,8 +31,13 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/skills ./skills
 COPY --from=builder /app/public ./public
 # scripts/ source is NOT copied — the backup endpoint spawns dist/scripts/backup.js
+# Examples for a first start. They are kept in defaults/ because a mounted
+# memory/ or config/ folder hides whatever the image has there. Your own
+# MEMORY.md and SOUL.md are never copied into the image (see .dockerignore).
+COPY memory/SOUL.example.md memory/STRATEGIST.md ./defaults/memory/
+COPY config/heartbeat.example.json ./defaults/config/
 # Writable data locations
-RUN mkdir -p data logs config uploads output sessions backups \
+RUN mkdir -p data logs config memory uploads output sessions backups \
  && chown -R app:app /app
 USER app
 EXPOSE 3000

@@ -199,6 +199,10 @@ export async function runScheduledChecks(
     if (dueJob.taskType === "skill_call" && dueJob.skillName) {
       const prompt = `Run the ${dueJob.skillName} skill with these arguments: ${JSON.stringify(dueJob.skillArgs ?? {})}`;
       try {
+        // The skill may be gone since, or the job may be from before names were checked.
+        if (!skills.some(s => s.name === dueJob.skillName && s.execute)) {
+          throw new Error(`the skill "${dueJob.skillName}" is not installed or could not be loaded`);
+        }
         // Channel "heartbeat" is what the trading gate blocks: a scheduled
         // job cannot trade unless HYPERLIQUID_ALLOW_AUTONOMOUS=true.
         const msg: Message = { id: `cron-${randomUUID()}`, channel: "heartbeat", userId: "system", text: prompt, ts: Date.now() };
@@ -291,6 +295,10 @@ async function triageSmartJob(job: HeartbeatJob, apiKey: string): Promise<Triage
 
   const result = await callLLM({ messages }, apiKey);
 
+  // Half a decision is none: it must not be taken for a prompt to act on.
+  if (result.truncated) {
+    return { act: false, reason: "The model's triage reply was cut off, so nothing was done", prompt: null };
+  }
   if (!result.text) {
     return { act: false, reason: "Triage returned no response", prompt: null };
   }

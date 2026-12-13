@@ -11,7 +11,7 @@
  */
 
 import assert from "assert";
-import { mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import os from "os";
 import path from "path";
 
@@ -196,6 +196,12 @@ async function run() {
     assert.ok(typeof c === "number" && Math.abs(c - 1.225) < 0.001, `got ${c}`);
   });
 
+  await test("estimateCost applies the higher Claude Haiku 5.5 rates above 100K prompt tokens", () => {
+    const near = (got: number | undefined, want: number) => assert.ok(typeof got === "number" && Math.abs(got - want) < 1e-9, `got ${got}`);
+    near(usage.estimateCost("claude-haiku-5-5", 100_000, 10_000), 0.015);  // $0.10 in, $0.50 out per 1M
+    near(usage.estimateCost("claude-haiku-5-5", 200_000, 10_000), 0.125);  // $0.50 in, $2.50 out per 1M
+  });
+
   await test("estimateCost strips snapshot date suffix to match base model", () => {
     // OpenAI returns dated snapshots like gpt-5.4-2026-03-05 — must price as gpt-5.4.
     const a = usage.estimateCost("gpt-5.4-2026-03-05", 10_000, 1_000);
@@ -337,6 +343,104 @@ async function run() {
       // Put the provider choice back to the default for the tests that follow.
       rmSync(paths.config("provider.json"), { force: true });
     }
+  });
+
+  await test("a cut-off reply runs no tool and says it is not complete, from every provider", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const { paths } = await import("../src/paths.js");
+    const { openaiProvider } = await import("../src/llm/providers/openai.js");
+    const { anthropicProvider } = await import("../src/llm/providers/anthropic.js");
+    const { ollamaProvider } = await import("../src/llm/providers/ollama.js");
+    const { runAgentLoop } = await import("../src/orchestrator/agentLoop.js");
+    const { setProviderName } = await import("../src/llm/router.js");
+    let data: any;
+    axios.defaults.adapter = async (config: any) => ({ data, status: 200, statusText: "OK", headers: {}, config }) as any;
+    const payload = { messages: [{ role: "user", content: "hi" }] } as any;
+    const call = { id: "c1", type: "function", function: { name: "filesystem_skill", arguments: '{"action":"write","content":"half"}' } };
+    const chat = (finish_reason: string, message: any) => ({ choices: [{ finish_reason, message: { role: "assistant", content: null, ...message } }] });
+    const claude = (stop_reason: string, ...content: any[]) => ({ stop_reason, content });
+    const use = { type: "tool_use", id: "t1", name: "filesystem_skill", input: { action: "write", content: "half" } };
+    try {
+      for (const p of [openaiProvider, ollamaProvider]) {
+        for (const reason of ["length", "content_filter"]) {
+          data = chat(reason, { content: "Let me", tool_calls: [call] });
+          const r = await p.callLLM(payload, "k");
+          assert.deepStrictEqual([r.tool_calls, r.text, r.truncated, r.cutToolCalls], [null, "Let me", true, ["filesystem_skill"]], `${p.name} ${reason}`);
+        }
+        data = chat("tool_calls", { tool_calls: [call] });
+        const whole = await p.callLLM(payload, "k");
+        assert.strictEqual(whole.tool_calls!.length, 1, p.name);
+        assert.ok(!whole.truncated);
+      }
+      for (const reason of ["max_tokens", "model_context_window_exceeded"]) {
+        data = claude(reason, { type: "text", text: "Let me" }, use);
+        const r = await anthropicProvider.callLLM(payload, "k");
+        assert.deepStrictEqual([r.tool_calls, r.text, r.truncated, r.cutToolCalls], [null, "Let me", true, ["filesystem_skill"]], reason);
+      }
+      data = claude("refusal", use);
+      assert.deepStrictEqual((await anthropicProvider.callLLM(payload, "k")).tool_calls, null, "a refused reply runs nothing either");
+      data = claude("tool_use", use);
+      assert.strictEqual((await anthropicProvider.callLLM(payload, "k")).tool_calls!.length, 1);
+
+      // Through the agent loop: the tool does not run and the user is told.
+      setProviderName("ollama");
+      let ran = 0;
+      const tools: any[] = [{ name: "filesystem_skill", description: "files", path: "", execute: async () => { ran++; return "ok"; } }];
+      const mk = () => ({ id: `r70-${Math.random()}`, channel: "websocket", userId: "r70", text: "write it", ts: Date.now() }) as any;
+      data = chat("length", { tool_calls: [call] });
+      const cut = await runAgentLoop(mk(), tools, "ollama-local", { sessionId: "r70-cut" });
+      assert.strictEqual(ran, 0);
+      assert.match(cut.final, /cut off while it was asking for filesystem_skill, so that step was not run/);
+      data = chat("length", { content: "First half" });
+      assert.match((await runAgentLoop(mk(), tools, "ollama-local", { sessionId: "r70-cut" })).final, /^First half\n\n\[This reply was cut off/);
+      data = chat("stop", { content: "All of it" });
+      assert.strictEqual((await runAgentLoop(mk(), tools, "ollama-local", { sessionId: "r70-cut" })).final, "All of it");
+    } finally {
+      axios.defaults.adapter = savedAdapter;
+      rmSync(paths.config("provider.json"), { force: true });
+    }
+  });
+
+  await test("the Setup page's memory files: a missing one is empty, an unreadable one is an error, examples are copied in once", async () => {
+    const { readMemoryFiles, saveMemoryFiles, seedPersonalFiles } = await import("../src/memoryFiles.js");
+    const saved = process.env.DATA_DIR;
+    const dir = mkdtempSync(path.join(os.tmpdir(), "wardyn-memory-"));
+    const file = (name: string) => path.join(dir, "memory", name);
+    process.env.DATA_DIR = dir;
+    try {
+      assert.deepStrictEqual(readMemoryFiles(), { memory: "", soul: "" });
+      saveMemoryFiles({ memory: "", soul: "" });
+      assert.strictEqual(existsSync(file("SOUL.md")), false, "an empty box creates no file");
+      seedPersonalFiles();
+      const example = readFileSync(path.join("memory", "SOUL.example.md"), "utf8");
+      assert.strictEqual(readMemoryFiles().soul, example);
+      assert.ok(readMemoryFiles().memory.length > 0);
+      assert.ok(existsSync(file("STRATEGIST.md")));
+      // A missing MEMORY.md no longer hides SOUL.md from the page.
+      rmSync(file("MEMORY.md"));
+      assert.deepStrictEqual(readMemoryFiles(), { memory: "", soul: example });
+      saveMemoryFiles({ memory: "note", soul: "mine" });
+      seedPersonalFiles();
+      assert.deepStrictEqual(readMemoryFiles(), { memory: "note", soul: "mine" });
+      rmSync(file("SOUL.md"));
+      mkdirSync(file("SOUL.md"));
+      assert.throws(() => readMemoryFiles(), (e: any) => /Could not read SOUL\.md/.test(e.message) && !e.message.includes(dir));
+      // In the Docker image the examples are under defaults/.
+      const app = path.join(dir, "app");
+      mkdirSync(path.join(app, "defaults", "memory"), { recursive: true });
+      writeFileSync(path.join(app, "defaults", "memory", "SOUL.example.md"), "from the image");
+      process.env.APP_ROOT = app;
+      process.env.DATA_DIR = path.join(dir, "fresh");
+      seedPersonalFiles();
+      assert.deepStrictEqual(readMemoryFiles(), { memory: "", soul: "from the image" });
+    } finally {
+      delete process.env.APP_ROOT;
+      process.env.DATA_DIR = saved;
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const page = readFileSync(path.join("public", "setup.html"), "utf8");
+    assert.match(page, /<button id="saveMemory" disabled>/, "Save waits until both files were read");
   });
 
   await test("OpenAI and Anthropic calls carry a time limit, and a timeout reads plainly", async () => {

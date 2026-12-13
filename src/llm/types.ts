@@ -41,6 +41,10 @@ export interface LLMUsage {
 export interface LLMResponse {
   tool_calls: any[] | null;
   text: string | null;
+  /** The reply was cut off (output limit or content filter). `tool_calls` is then always null. */
+  truncated?: boolean;
+  /** Names of the tools a cut-off reply was asking for. They are not run. */
+  cutToolCalls?: string[];
   usage?: LLMUsage;
 }
 

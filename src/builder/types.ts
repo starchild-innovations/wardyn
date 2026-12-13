@@ -28,6 +28,8 @@ export interface BuilderResult {
 export interface ValidationResult {
   valid: boolean;
   output: string;
+  /** True when the checker itself (Python, Go, g++) is not installed: changing the code cannot help. */
+  unavailable?: boolean;
 }
 
 export interface SmokeTestResult {
@@ -35,6 +37,11 @@ export interface SmokeTestResult {
   output: string;
   error?: string;
   duration: number;
+  /**
+   * Set when the skill uses something the test run does not have (network,
+   * modules, stored keys, timers). Says what. Such a result is never `passed`.
+   */
+  notTested?: string;
   /** True when the failure is likely due to external resources (network, URLs), not code bugs */
   softFail?: boolean;
 }

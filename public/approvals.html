@@ -176,6 +176,15 @@
         </div>`;
       }
 
+      const test = testRun(approval);
+      const testHtml = `<div class="ast-warnings">
+        <h4>Test run</h4>
+        <div class="warning-item ${test.level}">
+          <span class="warning-dot"></span>
+          <span>${escapeHtml(test.text)}</span>
+        </div>
+      </div>`;
+
       let actionsHtml = '';
       if (approval.status === 'pending') {
         actionsHtml = `<div class="card-actions">
@@ -205,6 +214,7 @@
           ${approval.author ? '<span>by ' + escapeHtml(approval.author) + '</span>' : ''}
           <span>${escapeHtml(approval.description)}</span>
         </div>
+        ${testHtml}
         ${warningsHtml}
         <div class="code-files${openCode.has(approval.id) ? ' show' : ''}" id="code-${approval.id}">
           ${approval.files.map(f => `<h4>${escapeHtml(f.name)}${f.name === 'index.ts' ? ' (the file Wardyn runs)' : ''}</h4>
@@ -212,6 +222,21 @@
         </div>
         ${actionsHtml}
       </div>`;
+    }
+
+    // What is known about whether the skill works. Only a real pass says passed.
+    function testRun(approval) {
+      const t = approval.smokeTest;
+      if (!t) {
+        return { level: 'warn', text: approval.type === 'import'
+          ? 'Not tested. Imported packages are not tried before approval.'
+          : 'No test result was recorded for this build.' };
+      }
+      const cut = s => { s = String(s || ''); return s.length > 300 ? s.slice(0, 300) + '...' : s; };
+      if (t.notTested) return { level: 'warn', text: 'Not tested. ' + cut(t.notTested) };
+      if (t.passed) return { level: 'info', text: 'Passed with sample input. It returned: ' + cut(t.output || '(nothing)') };
+      if (t.softFail) return { level: 'warn', text: 'Did not pass. It may be a network problem and not the code: ' + cut(t.error) };
+      return { level: 'block', text: 'Failed: ' + cut(t.error || t.output || 'no reason given') };
     }
 
     function toggleCode(id) {
@@ -226,6 +251,7 @@
         const data = await res.json();
         if (data.ok) {
           loadApprovals();
+          if (data.warning) alert(data.warning);
         } else {
           alert('Approval failed: ' + (data.error || 'unknown'));
         }

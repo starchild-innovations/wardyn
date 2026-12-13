@@ -42,6 +42,7 @@ interface PriceRow {
   /** Long-context rates kick in when promptTokens > longThreshold. */
   longInput?: number;
   longCachedInput?: number;
+  longCacheWrite?: number;
   longOutput?: number;
   longThreshold?: number;
 }
@@ -72,7 +73,10 @@ const DEFAULT_PRICES: Record<string, PriceRow> = {
   "claude-opus-5":      { input: 5.00,  cachedInput: 0.50, cacheWrite: 6.25,  output: 25.00 },
   "claude-sonnet-5-5":  { input: 2.00,  cachedInput: 0.10, cacheWrite: 2.50,  output: 10.00 },
   "claude-sonnet-5":    { input: 2.00,  cachedInput: 0.20, cacheWrite: 2.50,  output: 10.00 },
-  "claude-haiku-5-5":   { input: 0.10,  cachedInput: 0.01, cacheWrite: 0.125, output: 0.50 },
+  // Prompts over 100K tokens are billed at the higher rates. The long cache rates
+  // keep the same share of the input rate as the short ones.
+  "claude-haiku-5-5":   { input: 0.10,  cachedInput: 0.01, cacheWrite: 0.125, output: 0.50,
+                          longInput: 0.50, longCachedInput: 0.05, longCacheWrite: 0.625, longOutput: 2.50, longThreshold: 100_000 },
   "claude-opus-4-8":    { input: 5.00,  cachedInput: 0.50, cacheWrite: 6.25,  output: 25.00 },
   "claude-opus-4-7":    { input: 5.00,  cachedInput: 0.50, cacheWrite: 6.25,  output: 25.00 },
   "claude-opus-4-6":    { input: 5.00,  cachedInput: 0.50, cacheWrite: 6.25,  output: 25.00 },
@@ -147,7 +151,7 @@ export function estimateCost(
   const inputRate  = isLong && row.longInput       != null ? row.longInput       : row.input;
   const cachedRate = isLong && row.longCachedInput != null ? row.longCachedInput : (row.cachedInput ?? inputRate);
   const outputRate = isLong && row.longOutput      != null ? row.longOutput      : row.output;
-  const writeRate  = row.cacheWrite ?? inputRate;
+  const writeRate  = isLong && row.longCacheWrite  != null ? row.longCacheWrite  : (row.cacheWrite ?? inputRate);
 
   const cached = Math.max(0, cachedTokens);
   const writes = Math.max(0, cacheWriteTokens);
@@ -177,7 +181,7 @@ export function unknownModelCost(provider: string, inTokens: number, outTokens: 
   let maxIn = 0, maxOut = 0;
   for (const [name, row] of Object.entries(getPrices())) {
     if (!name.startsWith(prefix)) continue;
-    maxIn = Math.max(maxIn, row.input, row.longInput ?? 0, row.cacheWrite ?? 0);
+    maxIn = Math.max(maxIn, row.input, row.longInput ?? 0, row.cacheWrite ?? 0, row.longCacheWrite ?? 0);
     maxOut = Math.max(maxOut, row.output, row.longOutput ?? 0);
   }
   return (Math.max(0, inTokens) / 1_000_000) * maxIn + (Math.max(0, outTokens) / 1_000_000) * maxOut;

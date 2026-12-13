@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from "fs";
 import type { LLMProvider, CallPayload, LLMResponse } from "../types.js";
 import { paths } from "../../paths.js";
 import { llmTimeoutMs, explainTimeout } from "../timeout.js";
+import { readChatCompletion } from "../chatCompletion.js";
 
 const MODELS_PATH = paths.config("models.json");
 
@@ -52,16 +53,12 @@ export const openaiProvider: LLMProvider = {
       throw explainTimeout(err, "OpenAI");
     }
 
-    const choice = res.data.choices[0].message;
     const usage = {
       promptTokens: res.data.usage?.prompt_tokens,
       outputTokens: res.data.usage?.completion_tokens,
       cachedTokens: res.data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
       model: res.data.model ?? model,
     };
-    if (choice.tool_calls?.length) {
-      return { tool_calls: choice.tool_calls, text: null, usage };
-    }
-    return { tool_calls: null, text: choice.content, usage };
+    return { ...readChatCompletion(res.data), usage };
   }
 };

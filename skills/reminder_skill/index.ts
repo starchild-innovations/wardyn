@@ -11,7 +11,7 @@ export const parameters = {
       description: "Reminder action: set (create), list (show all), delete (remove by id), check (return due reminders)",
     },
     message: { type: "string", description: "Reminder message (required for set)" },
-    dueIn: { type: "string", description: "When to remind — e.g. '30m', '2h', '1d', '3h30m' (required for set)" },
+    dueIn: { type: "string", description: "How long from now, in seconds, minutes, hours, days or weeks — e.g. '30m', '1.5h', '1d', '2w', '3h30m' (required for set). For months, give the number of days." },
     id: { type: "string", description: "Reminder ID (required for delete)" },
   },
   required: ["action"],
@@ -81,31 +81,34 @@ async function saveStore(store: ReminderStore): Promise<void> {
 
 /* ────────────────────── duration parser ────────────────────── */
 
-function parseDuration(input: string): number {
-  const str = input.toLowerCase().trim();
+const SECOND = 1000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
+const UNITS: [RegExp, number][] = [
+  [/^(s|secs?|seconds?)$/, SECOND],
+  [/^(m|mins?|minutes?)$/, MINUTE],
+  [/^(h|hrs?|hours?)$/, HOUR],
+  [/^(d|days?)$/, DAY],
+  [/^(w|wks?|weeks?)$/, 7 * DAY],
+];
+const MAX_MS = 3650 * DAY;
+
+/**
+ * "30m", "1h30m", "1.5 hours", "1 week", "in 2 days and 3 hours"; a plain
+ * number is minutes. The whole text must be understood: anything left over
+ * gives 0, because a reminder at the wrong time is worse than an error.
+ */
+export function parseDuration(input: string): number {
+  let rest = input.toLowerCase().trim().replace(/^in\s+/, "").replace(/\s+(from now|later)$/, "");
+  if (/^\d+(\.\d+)?$/.test(rest)) rest += "m";
+
   let totalMs = 0;
-
-  const patterns: [RegExp, number][] = [
-    [/(\d+)\s*d/g, 86400000],    // days
-    [/(\d+)\s*h/g, 3600000],     // hours
-    [/(\d+)\s*m(?!s)/g, 60000],  // minutes (not ms)
-    [/(\d+)\s*s/g, 1000],        // seconds
-  ];
-
-  for (const [re, mult] of patterns) {
-    let match;
-    while ((match = re.exec(str)) !== null) {
-      totalMs += parseInt(match[1], 10) * mult;
-    }
+  while (rest) {
+    const part = rest.match(/^(\d*\.?\d+|an?(?=\s))\s*([a-z]+)(?:\s*(?:,|\band\b)\s*(?=[\da.])|\s*)/);
+    const unit = part && UNITS.find(([names]) => names.test(part[2]));
+    if (!part || !unit) return 0;
+    totalMs += (/^an?$/.test(part[1]) ? 1 : Number(part[1])) * unit[1];
+    rest = rest.slice(part[0].length);
   }
-
-  if (totalMs === 0) {
-    // Try plain number as minutes
-    const num = parseInt(str, 10);
-    if (!isNaN(num) && num > 0) totalMs = num * 60000;
-  }
-
-  return totalMs;
+  return totalMs <= MAX_MS ? Math.round(totalMs) : 0;
 }
 
 /* ────────────────────── execute ────────────────────── */
@@ -124,7 +127,7 @@ export async function execute(args: any): Promise<string> {
       }
       const ms = parseDuration(dueIn);
       if (ms <= 0) {
-        return JSON.stringify({ status: "error", error: `Could not parse duration: "${dueIn}". Use formats like 30m, 2h, 1d, 3h30m` });
+        return JSON.stringify({ status: "error", error: `Could not understand "${dueIn}", so no reminder was set. Use seconds, minutes, hours, days or weeks, for example 30m, 1.5h, 1d, 2w or 3h30m. For months, give the number of days (at most 3650).` });
       }
 
       const now = new Date();

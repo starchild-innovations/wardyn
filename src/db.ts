@@ -216,6 +216,7 @@ function migrate(db: Database.Database): void {
   addColumnIfMissing(db, "sessions", "thinking_level", "TEXT NOT NULL DEFAULT 'medium'");
   addColumnIfMissing(db, "llm_usage", "cached_tokens", "INTEGER");
   addColumnIfMissing(db, "llm_usage", "cache_write_tokens", "INTEGER");
+  addColumnIfMissing(db, "approvals", "smoke_test", "TEXT"); // JSON: how the build's test run went
 }
 
 /** Idempotent ALTER TABLE — adds a column only if it doesn't already exist. */
