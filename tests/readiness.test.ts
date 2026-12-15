@@ -585,6 +585,63 @@ async function run() {
     delete process.env.OLLAMA_URL; delete process.env.OLLAMA_MODEL;
   });
 
+  // ─────── pairing and the key vault (round 72) ───────
+  section("pairing and key vault");
+
+  await test("the pairing reply names the real command and no page that does not exist", async () => {
+    const { pairingMessage } = await import("../src/security/pairingGuard.js");
+    const text = pairingMessage("telegram", "520A29");
+    assert.match(text, /npm run pair -- approve 520A29/);
+    assert.doesNotMatch(text, /myclaw|Setup page/);
+  });
+
+  await test("pair approve <channel> <code> approves the chat that was shown the code, not a new id", async () => {
+    const { checkPairing, approveForCli, listPairings } = await import("../src/security/pairingGuard.js");
+    const first = checkPairing("telegram", "555777");
+    assert.strictEqual(first.approved, false);
+    const code = first.code!;
+    const r = approveForCli("telegram", code);
+    assert.strictEqual(r.pairing?.externalId, "555777");
+    assert.strictEqual(checkPairing("telegram", "555777").approved, true);
+    assert.ok(!listPairings().some((p) => p.externalId === code), "no pairing was made for the code itself");
+
+    // a code given to another channel's chat is refused
+    const other = checkPairing("slack", "T1:C1:U1");
+    const wrong = approveForCli("telegram", other.code!);
+    assert.match(wrong.error || "", /was given to a slack chat/);
+    assert.strictEqual(checkPairing("slack", "T1:C1:U1").approved, false);
+
+    // something shaped like a code that no chat is waiting with is refused
+    assert.match(approveForCli("telegram", "ABC123").error || "", /no chat is waiting with code ABC123/);
+    assert.ok(!listPairings().some((p) => p.externalId === "ABC123"));
+
+    // an id named directly is still approved ahead of its first message
+    assert.strictEqual(approveForCli("telegram", "424242").pairing?.externalId, "424242");
+  });
+
+  await test("store-key works in a fresh DATA_DIR with no config folder yet", async () => {
+    const { storeKey, loadKeys, vaultPath } = await import("../src/security/keyVault.js");
+    const prev = process.env.DATA_DIR;
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-vault-"));
+    process.env.DATA_DIR = fresh;
+    try {
+      assert.ok(!existsSync(path.join(fresh, "config")));
+      storeKey("openai", "sk-test-only", "pass-phrase-for-test");
+      assert.strictEqual(vaultPath(), path.join(fresh, "config", "providers.enc"));
+      assert.ok(existsSync(vaultPath()));
+      assert.strictEqual(loadKeys("pass-phrase-for-test").openai, "sk-test-only");
+    } finally {
+      process.env.DATA_DIR = prev;
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test("the Setup page offers no deprecated Claude model", () => {
+    const html = readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8");
+    assert.doesNotMatch(html, /'claude-opus-4-5'/);
+    assert.match(html, /'claude-opus-5-5'/);
+  });
+
   // ─────── summary ───────
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {

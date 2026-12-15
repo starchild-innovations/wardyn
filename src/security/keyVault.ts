@@ -1,9 +1,9 @@
 import { randomBytes, createCipheriv, createDecipheriv, scryptSync } from "crypto";
-import { readFileSync, writeFileSync, existsSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import path from "path";
 import { zeroBuffer } from "./zeroize.js";
 import { paths } from "../paths.js";
-function vaultPath(): string {
+export function vaultPath(): string {
   return paths.config("providers.enc");
 }
 const VAULT_PATH_LEGACY = path.join(process.cwd(), "config", "providers.enc");
@@ -23,6 +23,7 @@ export function storeKey(name: string, value: string, passphrase: string) {
   const iv = randomBytes(12); const cipher = createCipheriv("aes-256-gcm", key, iv);
   const data = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
+  mkdirSync(path.dirname(p), { recursive: true }); // a fresh DATA_DIR has no config/ yet
   writeFileSync(p, Buffer.concat([salt, iv, tag, data]));
 }
 export function loadKeys(passphrase: string): Record<string, string> {

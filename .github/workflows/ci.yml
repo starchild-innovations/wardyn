@@ -38,6 +38,9 @@ jobs:
       - name: Readiness tests (encryption, retention, cost, SSRF)
         run: npx tsx tests/readiness.test.ts
 
+      - name: Skill tests
+        run: npx tsx tests/skills.test.ts
+
       - name: Smoke test (boot compiled server)
         env:
           SMOKE_PORT: 18085

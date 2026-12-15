@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * myclaw pair — manage DM pairings.
+ * npm run pair — manage DM pairings.
  *
  * Usage:
  *   npm run pair -- list
@@ -8,7 +8,8 @@
  *   npm run pair -- approve <channel> <externalId>
  *   npm run pair -- revoke <channel> <externalId>
  */
-import { approveByCode, approve, revoke, listPairings, type Channel } from "../src/security/pairingGuard.js";
+import "dotenv/config"; // read .env as the server does, so DATA_DIR set there is seen
+import { approveByCode, approveForCli, revoke, listPairings, type Channel } from "../src/security/pairingGuard.js";
 
 const VALID: Channel[] = ["telegram", "discord", "slack", "whatsapp"];
 
@@ -40,8 +41,9 @@ if (cmd === "list") {
     console.log(`approved ${p.channel}:${p.externalId}`);
   } else if (a && b) {
     if (!VALID.includes(a as Channel)) { console.error(`unknown channel: ${a}`); process.exit(2); }
-    const p = approve(a as Channel, b);
-    console.log(`approved ${p.channel}:${p.externalId}`);
+    const r = approveForCli(a as Channel, b);
+    if (!r.pairing) { console.error(r.error); process.exit(1); }
+    console.log(`approved ${r.pairing.channel}:${r.pairing.externalId}`);
   } else usage();
 } else if (cmd === "revoke") {
   if (!a || !b) usage();

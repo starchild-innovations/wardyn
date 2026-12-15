@@ -1,5 +1,5 @@
 import "dotenv/config";
-import { storeKey } from "../src/security/keyVault.js";
+import { storeKey, vaultPath } from "../src/security/keyVault.js";
 
 // Stores the key for LLM_PROVIDER (default openai), read from OPENAI_API_KEY or
 // ANTHROPIC_API_KEY, encrypted under KEY_PASSPHRASE.
@@ -9,4 +9,4 @@ if (!envName) throw new Error(`store-key handles openai and anthropic; LLM_PROVI
 const key = process.env[envName]; const pass = process.env.KEY_PASSPHRASE;
 if (!key || !pass) throw new Error(`${envName} and KEY_PASSPHRASE required`);
 storeKey(provider, key, pass);
-console.log(`Stored the encrypted ${provider} key at config/providers.enc`);
+console.log(`Stored the encrypted ${provider} key at ${vaultPath()}`);

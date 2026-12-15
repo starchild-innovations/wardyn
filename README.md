@@ -55,9 +55,13 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `BODY_LIMIT` | no | `1mb` | Request body cap. |
 | `RATE_LIMIT` | no | `30` | Requests per minute per IP address, counted together over sign-in (`/api/auth/login`), the three webhooks, skill builds and the package download address (`/api/hub/packages/<name>`). Other requests are not limited. |
 | `WS_RATE_LIMIT` | no | `20` | WebSocket messages per minute per client address. Behind a reverse proxy on the same machine, the address comes from `X-Forwarded-For`; any other peer (including Docker's bridge) is counted by its own address, so clients behind it share one limit. |
-| `TELEGRAM_WEBHOOK_SECRET` | per channel | — | Required to accept `/webhook/telegram`. |
+| `TELEGRAM_WEBHOOK_SECRET` | per channel | — | Required to accept `/webhook/telegram`. Telegram must send the same value as `secret_token` (see **Connect Telegram**). |
+| `TELEGRAM_BOT_TOKEN` | per channel | — | Bot token from @BotFather, used to send replies. A token saved on the Setup page (encrypted) takes priority. |
+| `DISCORD_BOT_TOKEN` | per channel | — | Starts the Discord bot. A token saved on the Setup page (encrypted) takes priority. |
 | `DISCORD_PUBLIC_KEY` | per channel | — | Ed25519 hex; required to accept `/webhook/discord`. |
-| Slack signing secret | per channel | — | Stored in encrypted vault (`config/providers.enc`). Required for `/webhook/slack`. |
+| `SLACK_BOT_TOKEN` | per channel | — | Used to send Slack replies. A token saved on the Setup page (encrypted) takes priority. |
+| `SLACK_SIGNING_SECRET` | per channel | — | Required for `/webhook/slack`. A secret saved on the Setup page (encrypted in `config/providers.enc`) takes priority. |
+| `PAIRING_DISABLED` | no | off | Set to `1` to answer every chat without pairing. Not recommended. |
 | `ENABLE_HSTS` | no | off (on in prod) | Forces `Strict-Transport-Security` even in dev. |
 | `LOG_LEVEL` | no | `info` | One of `debug`/`info`/`warn`/`error`. |
 | `LOG_FORMAT` | no | `json` | `json` (one record per line, shipper-friendly) or `pretty` (color-tagged human terminal output). |
@@ -373,6 +377,33 @@ Features that matter for single-operator production use:
   instead of reporting success.
 - **Heartbeat safety** — smart-mode triage prompts are scanned through
   SafetySpine before execution; blocks are routed to the audit log.
+
+## Connect Telegram
+
+Wardyn gets Telegram messages through a webhook only (it does not poll), so Telegram must be able to reach `/webhook/telegram` at a public HTTPS address.
+
+1. Create a bot with @BotFather and copy its token. Save it on the Setup page under Channels (stored encrypted), or set `TELEGRAM_BOT_TOKEN`.
+2. Set `TELEGRAM_WEBHOOK_SECRET` in `.env` to a long random value (letters, digits, `_` and `-`), then restart. Without it every Telegram update is refused.
+3. Give Wardyn a public HTTPS address: a reverse proxy (see **Reverse proxy**) or a tunnel such as cloudflared or ngrok pointed at `PORT`. Add that host name to `ALLOWED_HOSTS`.
+4. Register the webhook with the same secret. Telegram sends it back in the `X-Telegram-Bot-Api-Secret-Token` header, and Wardyn refuses updates without it:
+
+```bash
+curl "https://api.telegram.org/bot<bot token>/setWebhook" \
+  -d "url=https://<your host>/webhook/telegram" \
+  -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
+```
+
+5. Message the bot. The first reply is a pairing code; approve it (below), then message it again.
+
+### Pairing
+
+Wardyn answers a Telegram, Slack or WhatsApp chat, or a Discord webhook request, only after you approve it. The first message gets a reply with a six-character code. In the Wardyn folder, run:
+
+```bash
+npm run pair -- approve <code>
+npm run pair -- list                       # waiting chats and their codes
+npm run pair -- revoke <channel> <id>      # stop answering a chat
+```
 
 ## Channels — caveats
 

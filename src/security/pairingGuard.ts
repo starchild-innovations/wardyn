@@ -86,13 +86,40 @@ export function checkPairing(
   return { approved: false, code, isNew: true };
 }
 
-export function pairingMessage(channel: Channel, code: string): string {
+export function pairingMessage(_channel: Channel, code: string): string {
   return [
     "This agent requires pairing before it will respond.",
     `Pairing code: ${code}`,
-    `Ask the operator to run:  myclaw pair approve ${channel} ${code}`,
-    "(or approve via the Setup page).",
+    `Ask the operator to run, in the Wardyn folder:  npm run pair -- approve ${code}`,
   ].join("\n");
+}
+
+/**
+ * `npm run pair -- approve <channel> <value>`: <value> is a chat's external id, or the
+ * pairing code that chat was shown. A code approves the chat it was given to, never a
+ * new id spelled like the code.
+ */
+export function approveForCli(channel: Channel, value: string): { pairing?: Pairing; error?: string } {
+  ensureTable();
+  const db = getDb();
+  const id = value.trim();
+  const known = db.prepare("SELECT 1 FROM pairings WHERE channel = ? AND external_id = ?").get(channel, id);
+  if (known) return { pairing: approve(channel, id) };
+  const code = id.toUpperCase();
+  const pending = db
+    .prepare("SELECT * FROM pairings WHERE code = ? AND approved_at IS NULL")
+    .get(code) as any;
+  if (pending) {
+    if (pending.channel !== channel) {
+      return { error: `code ${code} was given to a ${pending.channel} chat, not ${channel}; nothing was approved` };
+    }
+    const p = approveByCode(code);
+    return p ? { pairing: p } : { error: `code ${code} not found or already approved` };
+  }
+  if (/^[0-9a-f]{6}$/i.test(id) && /[a-f]/i.test(id)) {
+    return { error: `no chat is waiting with code ${code}, so nothing was approved. Run "npm run pair -- list" to see the waiting codes.` };
+  }
+  return { pairing: approve(channel, id) };
 }
 
 export function approveByCode(code: string): Pairing | null {

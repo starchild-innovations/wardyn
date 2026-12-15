@@ -1246,7 +1246,7 @@ server.listen(PORT, HOST, () => {
   Provider   ${getProviderName()}
   Skills     ${skills.length} loaded
   Channels   ${channels.join(", ")}
-  Heartbeat  ${heartbeatJobs.length} job(s) (${listJobs(true).length} enabled)
+  Heartbeat  ${listJobs().length} job(s) (${listJobs(true).length} enabled)
   Boot       ${bootMs}ms
 ${notes.length ? "\n  " + notes.map(n => "• " + n).join("\n  ") + "\n" : ""}
   Ready.
