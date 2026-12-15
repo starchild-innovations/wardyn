@@ -4,8 +4,51 @@ import { loadChannelConfig } from "./channelConfig.js";
 import { Message, SkillMeta } from "../types.js";
 import { runAgentLoop } from "../orchestrator/agentLoop.js";
 import { createPublicKey, verify as cryptoVerify } from "crypto";
+import { checkPairing, pairingMessage } from "../security/pairingGuard.js";
 
 let client: Client | null = null;
+
+/** A Discord message as the bot sees it. */
+export interface DiscordIncoming {
+  id: string;
+  authorId: string;
+  authorIsBot: boolean;
+  /** A DM, or a server channel; pairing is per channel, as for /webhook/discord. */
+  channelId: string;
+  isDM: boolean;
+  mentioned: boolean;
+  /** The text with the bot's mention removed. */
+  text: string;
+}
+
+/**
+ * What the bot does with one message: ignore it, answer with a pairing code, or
+ * hand it to the agent. An unpaired DM or channel never reaches the agent and its
+ * tools; the operator approves it with `npm run pair -- approve <code>`.
+ */
+export async function routeDiscordMessage(
+  m: DiscordIncoming,
+  reply: (text: string) => Promise<void>,
+  answer: (msg: Message) => Promise<string | undefined>,
+): Promise<"ignored" | "pairing" | "answered"> {
+  if (m.authorIsBot) return "ignored";
+  // Only when mentioned or in a DM
+  if (!m.isDM && !m.mentioned) return "ignored";
+  if (!m.text) return "ignored";
+
+  const pairing = checkPairing("discord", m.channelId || "unknown");
+  if (!pairing.approved) {
+    try { await reply(pairingMessage("discord", pairing.code!)); } catch {}
+    return "pairing";
+  }
+
+  const final = await answer({ id: m.id, channel: "discord", userId: m.authorId, text: m.text, ts: Date.now() });
+  if (final) {
+    // Discord has a 2000 char limit per message — split if needed
+    for (const chunk of splitMessage(final, 2000)) await reply(chunk);
+  }
+  return "answered";
+}
 
 function getToken(): string {
   const cfg = loadChannelConfig();
@@ -46,46 +89,28 @@ export function startDiscordBot(
   });
 
   client.on("messageCreate", async (msg: DiscordMessage) => {
-    // Ignore bot messages (including our own)
-    if (msg.author.bot) return;
-
-    // Only respond when mentioned or in DMs
-    const isDM = !msg.guild;
-    const isMentioned = client!.user && msg.mentions.has(client!.user);
-    if (!isDM && !isMentioned) return;
-
-    // Strip the bot mention from the text
-    let text = msg.content;
-    if (client!.user) {
-      text = text.replace(new RegExp(`<@!?${client!.user.id}>`, "g"), "").trim();
-    }
-
-    if (!text) return;
-
-    const normalized: Message = {
+    const me = client!.user;
+    const incoming: DiscordIncoming = {
       id: msg.id,
-      channel: "discord",
-      userId: msg.author.id,
-      text,
-      ts: Date.now(),
+      authorId: msg.author.id,
+      authorIsBot: msg.author.bot,
+      channelId: msg.channelId,
+      isDM: !msg.guild,
+      mentioned: !!me && msg.mentions.has(me),
+      text: me ? msg.content.replace(new RegExp(`<@!?${me.id}>`, "g"), "").trim() : msg.content.trim(),
     };
 
     try {
-      // Show typing indicator while processing
-      if ("sendTyping" in msg.channel) await msg.channel.sendTyping();
-
-      const key = getProviderKey();
-      const result = await runAgentLoop(normalized, skills, key, {
-        sessionId: "default",
-      });
-
-      if (result.final) {
-        // Discord has a 2000 char limit per message — split if needed
-        const chunks = splitMessage(result.final, 2000);
-        for (const chunk of chunks) {
-          await msg.reply(chunk);
-        }
-      }
+      await routeDiscordMessage(
+        incoming,
+        async (text) => { await msg.reply(text); },
+        async (normalized) => {
+          // Show typing indicator while processing
+          if ("sendTyping" in msg.channel) await msg.channel.sendTyping();
+          const result = await runAgentLoop(normalized, skills, getProviderKey(), { sessionId: "default" });
+          return result.final;
+        },
+      );
     } catch (err: any) {
       console.error("Discord: error processing message:", err.message);
       try {

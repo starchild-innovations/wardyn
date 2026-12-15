@@ -397,7 +397,7 @@ curl "https://api.telegram.org/bot<bot token>/setWebhook" \
 
 ### Pairing
 
-Wardyn answers a Telegram, Slack or WhatsApp chat, or a Discord webhook request, only after you approve it. The first message gets a reply with a six-character code. In the Wardyn folder, run:
+Wardyn answers a Telegram, Slack or WhatsApp chat, or a Discord DM or channel (through the bot or the webhook), only after you approve it. The first message gets a reply with a six-character code. In the Wardyn folder, run:
 
 ```bash
 npm run pair -- approve <code>

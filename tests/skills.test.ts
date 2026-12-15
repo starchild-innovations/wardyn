@@ -517,6 +517,46 @@ async function run() {
     }
   }
 
+  section("Discord bot pairing");
+  {
+    const { routeDiscordMessage } = await import("../src/channels/discord.js");
+    const { approveByCode } = await import("../src/security/pairingGuard.js");
+    const base = { id: "m1", authorId: "u1", authorIsBot: false, channelId: "dm-123", isDM: true, mentioned: false, text: "list my files" };
+    const go = async (over: Record<string, unknown> = {}) => {
+      const replies: string[] = [];
+      let asked = 0;
+      const outcome = await routeDiscordMessage({ ...base, ...over } as any, async (t) => { replies.push(t); },
+        async () => { asked++; return "the agent's answer"; });
+      return { outcome, replies, asked };
+    };
+
+    await test("an unpaired Discord DM gets a code, never the agent", async () => {
+      const r = await go();
+      assert.strictEqual(r.outcome, "pairing");
+      assert.strictEqual(r.asked, 0, "the agent and its tools were not reached");
+      assert.match(r.replies[0], /npm run pair -- approve [0-9A-F]{6}/);
+      const again = await go();
+      assert.strictEqual(again.asked, 0);
+      assert.strictEqual(again.replies[0], r.replies[0], "the same code again");
+    });
+
+    await test("after approval by its code, that DM is answered; another channel still needs pairing", async () => {
+      const code = /approve ([0-9A-F]{6})/.exec((await go()).replies[0])![1];
+      assert.ok(approveByCode(code));
+      const r = await go();
+      assert.deepStrictEqual([r.outcome, r.asked, r.replies], ["answered", 1, ["the agent's answer"]]);
+      const other = await go({ channelId: "server-channel-9", isDM: false, mentioned: true });
+      assert.deepStrictEqual([other.outcome, other.asked], ["pairing", 0]);
+    });
+
+    await test("bots, unmentioned server messages and empty text are ignored", async () => {
+      for (const over of [{ authorIsBot: true }, { isDM: false, mentioned: false, channelId: "c2" }, { text: "" }]) {
+        const r = await go(over);
+        assert.deepStrictEqual([r.outcome, r.asked, r.replies.length], ["ignored", 0, 0], JSON.stringify(over));
+      }
+    });
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }
