@@ -417,7 +417,8 @@ async function run() {
       });
     } finally {
       process.chdir(REPO);
-      fs.rmdirSync(modules);
+      // The link itself, not what it points to: a junction on Windows, a symlink elsewhere.
+      if (process.platform === "win32") fs.rmdirSync(modules); else fs.unlinkSync(modules);
     }
   }
 
