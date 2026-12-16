@@ -4,7 +4,7 @@
  * Unknown external IDs (Telegram chat_id, Discord channel_id, Slack user_id,
  * WhatsApp jid) must be explicitly paired before the agent will respond. Each
  * unknown sender receives a 6-char code in-channel; the operator approves via
- * `POST /api/pairings/approve` or the `myclaw pair` CLI.
+ * `POST /api/pairings/approve` or the `npm run pair` command.
  *
  * Bypass: set env `PAIRING_DISABLED=1` to keep legacy behavior.
  */

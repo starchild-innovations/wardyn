@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * myclaw doctor — validate install state.
+ * Wardyn doctor (npm run doctor) — validate install state.
  *
  * Runs a battery of checks, prints pass/warn/fail, exits non-zero on any
  * FAIL. Designed to be safe to run anytime (no mutating operations).
@@ -209,7 +209,7 @@ async function main() {
     console.log(JSON.stringify(results, null, 2));
   } else {
     const icons: Record<Level, string> = { ok: "[ OK ]", warn: "[WARN]", fail: "[FAIL]", skip: "[SKIP]" };
-    console.log("\nmyclaw doctor\n");
+    console.log("\nWardyn doctor\n");
     for (const r of results) {
       console.log(`  ${icons[r.level]}  ${r.name.padEnd(22)}  ${r.detail}`);
     }

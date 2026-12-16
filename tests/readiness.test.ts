@@ -595,6 +595,22 @@ async function run() {
     assert.doesNotMatch(text, /myclaw|Setup page/);
   });
 
+  await test("no script or source file uses the old name myclaw (npm run doctor printed it)", async () => {
+    const { readdirSync, statSync } = await import("fs");
+    const root = process.cwd();
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const p = path.join(dir, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (/\.(ts|tsx|js|mjs|html)$/.test(name) && /myclaw/i.test(readFileSync(p, "utf8"))) hits.push(path.relative(root, p));
+      }
+    };
+    walk(path.join(root, "src"));
+    walk(path.join(root, "scripts"));
+    assert.deepEqual(hits, []);
+  });
+
   await test("pair approve <channel> <code> approves the chat that was shown the code, not a new id", async () => {
     const { checkPairing, approveForCli, listPairings } = await import("../src/security/pairingGuard.js");
     const first = checkPairing("telegram", "555777");
