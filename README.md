@@ -35,6 +35,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `LLM_PROVIDER` | no | `openai` | `openai`, `anthropic` or `ollama`. A provider chosen in Settings (`config/provider.json`) takes priority. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | no | `claude-sonnet-5-5` / `gpt-5.4` | Model for each provider. The Setup page's choice (`config/models.json`) takes priority. Claude 4.6 and later use adaptive thinking, which counts toward the reply's token limit. |
 | `OPENAI_IMAGE_MODEL` | no | `gpt-image-2.6-flare` | Model for the image skill. OpenAI retires image models about once a year; set a newer one here if images stop working. |
+| `ALLOW_UNSUPERVISED_SKILLS` | no | empty | `exec_skill`, `code_runner_skill` and `email_skill` run without an approval step, so the model is offered only the ones named here (comma-separated, or `all`). See **Important: code execution**. |
 | `LLM_FALLBACK_ORDER` | no | `openai,anthropic,ollama` | Providers tried when the chosen one fails. See **Model providers and fallback** below. |
 | `LLM_TIMEOUT_SECONDS` | no | `300` | How long to wait for one reply from OpenAI or Anthropic. After that the call fails with a plain message and the fallback providers are tried. Ollama has its own fixed limit of 120 seconds. |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | no | — | Read by `npm run store-key`, and used directly only when falling back to that provider. The main provider's key must be in the encrypted vault (Setup page or `npm run store-key`). |
@@ -118,7 +119,12 @@ set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want 
 
 ## Important: code execution
 
-The bundled `exec_skill` and `code_runner_skill` run code that the model writes, as soon as it
+**Off unless you turn them on.** `exec_skill`, `code_runner_skill` and `email_skill` are not
+offered to the model unless `ALLOW_UNSUPERVISED_SKILLS` names them (for example
+`ALLOW_UNSUPERVISED_SKILLS=email_skill`, or `all`). The Skills page marks the ones that are off.
+Read the rest of this section before you turn one on.
+
+When on, `exec_skill` and `code_runner_skill` run code that the model writes, as soon as it
 asks, with no approval step. The code runs as the same operating-system user as Wardyn. Wardyn's
 environment variables are not passed to it, but a text filter is all that stands between it and
 your files: code can read Wardyn's `.env` (with `API_TOKEN` and `KEY_PASSPHRASE`), its data folder

@@ -1,5 +1,6 @@
 import { existsSync } from "fs";
 import path from "path";
+import { isSkillOff, skillOffMessage } from "../security/unsupervisedSkills.js";
 import { pathToFileURL } from "url";
 import { randomUUID } from "crypto";
 import { Message, SkillMeta } from "../types.js";
@@ -203,6 +204,7 @@ export async function runScheduledChecks(
         if (!skills.some(s => s.name === dueJob.skillName && s.execute)) {
           throw new Error(`the skill "${dueJob.skillName}" is not installed or could not be loaded`);
         }
+        if (isSkillOff(dueJob.skillName)) throw new Error(skillOffMessage(dueJob.skillName));
         // Channel "heartbeat" is what the trading gate blocks: a scheduled
         // job cannot trade unless HYPERLIQUID_ALLOW_AUTONOMOUS=true.
         const msg: Message = { id: `cron-${randomUUID()}`, channel: "heartbeat", userId: "system", text: prompt, ts: Date.now() };

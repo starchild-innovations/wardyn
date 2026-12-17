@@ -1,5 +1,6 @@
 import { Message, Attachment, ToolCall, ToolResult, SkillMeta, OnStream } from "../types.js";
 import { readFileSync, appendFileSync, mkdirSync, existsSync } from "fs";
+import { offeredSkills } from "../security/unsupervisedSkills.js";
 import path from "path";
 import { callLLM } from "../llm/router.js";
 import { readAttachmentContent } from "../uploads/uploadHandler.js";
@@ -109,7 +110,7 @@ function checkpointAbort(signal: AbortSignal): void {
 
 export async function runAgentLoop(
   msg: Message,
-  tools: SkillMeta[],
+  installed: SkillMeta[],
   providerKey: string,
   onStreamOrOpts?: OnStream | AgentLoopOptions
 ) {
@@ -126,6 +127,9 @@ export async function runAgentLoop(
     callerSignal = onStreamOrOpts.signal;
   }
   const signal = combineSignals(callerSignal);
+  // exec, code runner and email send only when ALLOW_UNSUPERVISED_SKILLS names them:
+  // a skill that is off is neither listed for the model nor run if it asks for it.
+  const tools = offeredSkills(installed);
 
   // Load or create session — unified across all channels (single-user agent)
   const sid = sessionId ?? "default";

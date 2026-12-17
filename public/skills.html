@@ -209,10 +209,11 @@ async function loadSkills() {
             : `<span class="secrets-badge ok" title="All secrets configured">keys ok</span>`;
         }
       }
+      if (s.off) secretsBadge += '<span class="secrets-badge none" title="Not offered to the model: it runs without an approval step. To turn it on, name it in ALLOW_UNSUPERVISED_SKILLS (README, Important: code execution).">off</span>';
       return `<tr>
         <td class="skill-name">${esc(s.name)}${secretsBadge}</td>
         <td>${esc(summary(s.name, s.description))}</td>
-        <td><span class="skill-status ${s.hasExecute ? 'active' : 'inactive'}"></span></td>
+        <td><span class="skill-status ${s.hasExecute && !s.off ? 'active' : 'inactive'}"></span></td>
         <td>${prot
           ? '<span class="protected">built-in</span>'
           : `<button class="delete-btn" onclick="deleteSkill('${esc(s.name)}')" title="Delete">&times;</button>`

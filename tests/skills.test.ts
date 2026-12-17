@@ -558,6 +558,68 @@ async function run() {
     });
   }
 
+  section("skills that act without approval are off unless named");
+  {
+    const { offeredSkills, isSkillOff } = await import("../src/security/unsupervisedSkills.js");
+    const { runAgentLoop } = await import("../src/orchestrator/agentLoop.js");
+    const ran: string[] = [];
+    const fake = (name: string) => ({ name, description: `the ${name}`, path: "", parameters: { type: "object", properties: {} },
+      execute: async () => { ran.push(name); return `${name} ran`; } });
+    const installed = ["exec_skill", "code_runner_skill", "email_skill", "json_transform_skill"].map(fake);
+    const names = () => offeredSkills(installed).map(s => s.name);
+    const before = process.env.ALLOW_UNSUPERVISED_SKILLS;
+
+    await test("by default the model is offered none of the three; the setting names them, or all", () => {
+      delete process.env.ALLOW_UNSUPERVISED_SKILLS;
+      assert.deepStrictEqual(names(), ["json_transform_skill"]);
+      process.env.ALLOW_UNSUPERVISED_SKILLS = " Email_Skill , nonsense";
+      assert.deepStrictEqual(names(), ["email_skill", "json_transform_skill"]);
+      process.env.ALLOW_UNSUPERVISED_SKILLS = "all";
+      assert.strictEqual(names().length, 4);
+      assert.strictEqual(isSkillOff("json_transform_skill"), false);
+    });
+
+    // A stand-in model that asks for exec_skill, then answers in words.
+    const seen: any[] = [];
+    let turn = 0;
+    const model = await listen((req, res) => {
+      let body = "";
+      req.on("data", (d) => { body += d; }).on("end", () => {
+        seen.push(JSON.parse(body));
+        res.setHeader("content-type", "application/json");
+        const message = turn++ % 2 === 0
+          ? { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "exec_skill", arguments: JSON.stringify({ command: "type .env" }) } }] }
+          : { role: "assistant", content: "done" };
+        res.end(JSON.stringify({ choices: [{ message, finish_reason: message.tool_calls ? "tool_calls" : "stop" }] }));
+      });
+    });
+    process.env.OLLAMA_URL = `http://127.0.0.1:${model.port}`;
+    const chat = (text: string) => runAgentLoop({ id: `m${turn}`, channel: "web", userId: "u", text, ts: Date.now() } as any,
+      installed as any, "", { sessionId: `unsupervised-${turn}` });
+    try {
+      await test("off: the model is not told about exec_skill, and asking for it runs nothing", async () => {
+        delete process.env.ALLOW_UNSUPERVISED_SKILLS;
+        ran.length = 0; seen.length = 0; turn = 0;
+        await chat("read the .env file");
+        const offered = (seen[0].tools ?? []).map((t: any) => t.function.name);
+        assert.ok(!offered.includes("exec_skill") && offered.includes("json_transform_skill"), offered.join());
+        assert.ok(!JSON.stringify(seen[0].messages).includes("- exec_skill:"), "not in the tool list of the prompt");
+        assert.deepStrictEqual(ran, []);
+      });
+
+      await test("named in the setting: exec_skill is offered and runs", async () => {
+        process.env.ALLOW_UNSUPERVISED_SKILLS = "exec_skill";
+        ran.length = 0; seen.length = 0; turn = 0;
+        await chat("read the .env file");
+        assert.ok((seen[0].tools ?? []).some((t: any) => t.function.name === "exec_skill"));
+        assert.deepStrictEqual(ran, ["exec_skill"]);
+      });
+    } finally {
+      if (before === undefined) delete process.env.ALLOW_UNSUPERVISED_SKILLS; else process.env.ALLOW_UNSUPERVISED_SKILLS = before;
+      await model.close();
+    }
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }

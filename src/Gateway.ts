@@ -7,6 +7,7 @@ import path from "path";
 import fs from "fs";
 import { loadSkills } from "./skills/loader.js";
 import { runAgentLoop, abortAllAgentLoops } from "./orchestrator/agentLoop.js";
+import { isSkillOff } from "./security/unsupervisedSkills.js";
 import { Message } from "./types.js";
 import { loadKeys, storeKey } from "./security/keyVault.js";
 import { sendTelegramReply, extractChatId } from "./channels/telegram.js";
@@ -332,6 +333,7 @@ app.get("/api/skills", requireAuth, (_req, res) => {
       name: s.name,
       description: s.description,
       hasExecute: !!s.execute,
+      off: isSkillOff(s.name),
       secrets: s.secrets,
     })),
   });
