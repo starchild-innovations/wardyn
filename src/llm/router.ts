@@ -198,7 +198,7 @@ export async function callLLM(
     );
 
     // Try each fallback
-    const errors: string[] = [`${primaryName}: ${primaryErr.message}`];
+    const errors: string[] = [failureLine(primaryName, primaryErr)];
 
     for (const fbName of fallbacks) {
       const fbProvider = providers[fbName];
@@ -218,7 +218,7 @@ export async function callLLM(
         console.warn(`[router] Fallback ${fbName} succeeded`);
         return result;
       } catch (fbErr: any) {
-        errors.push(`${fbName}: ${fbErr.message}`);
+        errors.push(failureLine(fbName, fbErr));
         continue;
       }
     }
@@ -255,11 +255,39 @@ function getFallbackKey(providerName: string, currentKey: string): string | null
 }
 
 function formatError(providerName: string, err: any): Error {
+  const plain = plainProviderError(providerName, err);
+  if (plain) return new Error(plain);
   const msg = err.response?.data?.error?.message
     || err.response?.data?.error?.type
     || err.message
     || "LLM call failed";
   return new Error(`[${providerName}] ${msg}`);
+}
+
+/**
+ * Plain words for the provider replies a user can act on: a refused key, an
+ * unknown model, a rate limit. Null for anything else, which keeps the
+ * provider's own message.
+ */
+export function plainProviderError(providerName: string, err: any): string | null {
+  const status = err?.response?.status;
+  const label = PROVIDER_LABELS[providerName] || providerName;
+  if (status === 401 || status === 403) {
+    return `${label} refused the API key (HTTP ${status}). Check the ${label} key on the Setup page (/ui/setup.html).`;
+  }
+  if (status === 404) {
+    const model = getModelConfig()[providerName] ?? "?";
+    return `${label} does not know the model "${model}" (HTTP 404). The name may be wrong or retired: pick another model on the Setup page.`;
+  }
+  if (status === 429) {
+    return `${label} is limiting requests (HTTP 429): too many at once, or the account has run out of credit. Wait a minute and try again, or check your ${label} account.`;
+  }
+  return null;
+}
+
+/** One line of the "All LLM providers failed" list. */
+function failureLine(providerName: string, err: any): string {
+  return `${providerName}: ${plainProviderError(providerName, err) ?? err?.message ?? String(err)}`;
 }
 
 // Re-export types for convenience

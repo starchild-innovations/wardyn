@@ -51,6 +51,6 @@ export const ollamaProvider: LLMProvider = {
       throw err;
     });
 
-    return readChatCompletion(res.data);
+    return readChatCompletion(res.data, "Ollama");
   }
 };

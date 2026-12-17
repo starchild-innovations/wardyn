@@ -116,6 +116,17 @@ The bundled Hyperliquid skill trades on the **live** exchange. With a wallet key
 with no separate confirmation step. Scheduled jobs (heartbeat and cron) cannot trade unless you
 set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want trading.
 
+## Important: code execution
+
+The bundled `exec_skill` and `code_runner_skill` run code that the model writes, as soon as it
+asks, with no approval step. The code runs as the same operating-system user as Wardyn. Wardyn's
+environment variables are not passed to it, but a text filter is all that stands between it and
+your files: code can read Wardyn's `.env` (with `API_TOKEN` and `KEY_PASSPHRASE`), its data folder
+and the key vault. Once SMTP settings are stored in Skill Secrets, `email_skill` also sends mail
+when the model asks, with no approval step. Anyone who can chat with Wardyn (including a Telegram,
+Discord or Slack chat it answers), and any web page the model reads, can try to steer it into
+doing this. The Approvals page covers built and imported skills only, not these calls.
+
 ## Auth model
 
 Two callers are supported:
@@ -367,7 +378,10 @@ Features that matter for single-operator production use:
   and a missing one is shown to you. A valid signature means the package was
   not changed after signing, not that its author can be trusted: read the
   code, because an approved skill runs with Wardyn's access to your
-  computer. `SKIP_APPROVAL=true` turns the queue off.
+  computer. `SKIP_APPROVAL=true` turns the queue off. The queue is for
+  installing skills: calls to skills that are already installed, the bundled
+  ones included, run without it (see
+  [Important: code execution](#important-code-execution)).
 - **Backup integrity** — `npm run backup` writes a SHA-256 checksum for
   every file into the manifest and runs `PRAGMA quick_check` on the DB
   snapshot immediately after writing. Validation failure exits code 2, so

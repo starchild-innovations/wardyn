@@ -14,7 +14,8 @@ import path from "path";
 import dotenv from "dotenv";
 import { getDb, closeDb } from "../src/db.js";
 import { auditLogger } from "../src/security/auditLog.js";
-import { loadKeys } from "../src/security/keyVault.js";
+import { loadKeys, vaultPath } from "../src/security/keyVault.js";
+import { paths } from "../src/paths.js";
 import { loadChannelConfig } from "../src/channels/channelConfig.js";
 import { loadSkills } from "../src/skills/loader.js";
 import { getProviderName, getModelConfig } from "../src/llm/router.js";
@@ -38,7 +39,9 @@ function fmtBytes(n: number): string {
 }
 
 async function main() {
-  const cwd = process.cwd();
+  // The app's own files (package.json) are under APP_ROOT; everything the
+  // server writes is under DATA_DIR, through the same paths module it uses.
+  const appRoot = paths.appRoot;
 
   if (process.argv.includes("--reseed-audit")) {
     const { fixed, total } = auditLogger.reseedChain();
@@ -48,8 +51,8 @@ async function main() {
   }
 
   await check("working dir", () => {
-    const pkg = path.join(cwd, "package.json");
-    if (!existsSync(pkg)) return { level: "fail", detail: `no package.json at ${cwd}` };
+    const pkg = path.join(appRoot, "package.json");
+    if (!existsSync(pkg)) return { level: "fail", detail: `no package.json at ${appRoot}` };
     const j = JSON.parse(readFileSync(pkg, "utf8"));
     return { level: "ok", detail: `${j.name} v${j.version}` };
   });
@@ -62,18 +65,17 @@ async function main() {
   });
 
   await check("data dir", () => {
-    const d = path.join(cwd, "data");
-    if (!existsSync(d)) return { level: "warn", detail: "data/ missing — will be created on first start" };
-    return { level: "ok", detail: path.basename(d) };
+    const d = paths.data();
+    if (!existsSync(d)) return { level: "warn", detail: `${d} missing — will be created on first start` };
+    return { level: "ok", detail: d };
   });
 
   await check("sqlite database", () => {
     try {
       const db = getDb();
       const n = (db.prepare("SELECT COUNT(*) c FROM sessions").get() as any).c;
-      const size = existsSync(path.join(cwd, "data", "secureclaw.db"))
-        ? fmtBytes(statSync(path.join(cwd, "data", "secureclaw.db")).size)
-        : "?";
+      const dbFile = paths.data("secureclaw.db");
+      const size = existsSync(dbFile) ? fmtBytes(statSync(dbFile).size) : "?";
       return { level: "ok", detail: `${n} sessions, db=${size}` };
     } catch (e: any) { return { level: "fail", detail: e.message }; }
   });
@@ -88,7 +90,7 @@ async function main() {
   });
 
   await check("key vault", () => {
-    const vault = path.join(cwd, "config", "providers.enc");
+    const vault = vaultPath();
     if (!existsSync(vault)) return { level: "warn", detail: "not initialized — run npm run store-key" };
     const pp = process.env.KEY_PASSPHRASE;
     if (!pp) return { level: "warn", detail: "KEY_PASSPHRASE not set — vault cannot be read" };
@@ -143,7 +145,7 @@ async function main() {
   });
 
   await check("memory files", () => {
-    const memDir = path.join(cwd, "memory");
+    const memDir = paths.memory();
     if (!existsSync(memDir)) return { level: "warn", detail: "memory/ missing" };
     const soul = existsSync(path.join(memDir, "SOUL.md"));
     const memory = existsSync(path.join(memDir, "MEMORY.md"));
@@ -164,15 +166,19 @@ async function main() {
         }
       } catch {}
     };
-    for (const d of ["data", "logs", "sessions", "uploads", "output", "backups"]) {
-      const dir = path.join(cwd, d);
+    // With DATA_DIR set the database folder is DATA_DIR itself, which holds the
+    // others: walk each folder once.
+    const dirs = [paths.data(), paths.logs(), paths.sessions(), paths.uploads(), paths.output(), paths.backups()];
+    const inside = (d: string, root: string) => d !== root && d.startsWith(root + path.sep);
+    for (const dir of new Set(dirs)) {
+      if (dirs.some(root => inside(dir, root))) continue;
       if (existsSync(dir)) walk(dir);
     }
     return { level: "ok", detail: `${files} files, ${fmtBytes(total)}` };
   });
 
   await check("uploads dir", () => {
-    const d = path.join(cwd, "uploads");
+    const d = paths.uploads();
     if (!existsSync(d)) return { level: "ok", detail: "not yet created" };
     const files = readdirSync(d).length;
     return { level: "ok", detail: `${files} pending upload(s)` };

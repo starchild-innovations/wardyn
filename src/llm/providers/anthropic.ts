@@ -3,7 +3,7 @@ import { readFileSync, existsSync } from "fs";
 import type { LLMProvider, CallPayload, LLMResponse } from "../types.js";
 import { paths } from "../../paths.js";
 import { llmTimeoutMs, explainTimeout } from "../timeout.js";
-import { cutOffReply } from "../chatCompletion.js";
+import { cutOffReply, unreadableReplyError } from "../chatCompletion.js";
 
 const MODELS_PATH = paths.config("models.json");
 const API_URL = "https://api.anthropic.com/v1/messages";
@@ -186,7 +186,10 @@ function convertMessages(msgs: CallPayload["messages"]): any[] {
 }
 
 function parseResponse(data: any, model: string, renameMaps?: Map<string, Record<string, string>>): LLMResponse {
-  const content = data.content ?? [];
+  // A body that is not a Messages reply (for example JSON cut off on the way)
+  // is an error, not an empty answer.
+  if (!data || typeof data !== "object" || !Array.isArray(data.content)) throw unreadableReplyError("Anthropic");
+  const content = data.content;
   // Anthropic reports cache reads/writes separately from input_tokens, so we sum
   // them into a single `promptTokens` (total input) and track the subsets.
   const uncached = data.usage?.input_tokens ?? 0;

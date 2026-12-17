@@ -59,6 +59,6 @@ export const openaiProvider: LLMProvider = {
       cachedTokens: res.data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
       model: res.data.model ?? model,
     };
-    return { ...readChatCompletion(res.data), usage };
+    return { ...readChatCompletion(res.data, "OpenAI"), usage };
   }
 };

@@ -68,13 +68,13 @@
 
     <section>
       <h2>Gateway Token</h2>
-      <label>API Token (x-api-token header)</label>
+      <label for="apiToken">API Token (x-api-token header)</label>
       <input id="apiToken" type="password" placeholder="not needed while you are signed in" />
     </section>
 
     <section>
       <h2>LLM Provider</h2>
-      <label>Provider</label>
+      <label for="providerSelect">Provider</label>
       <select id="providerSelect">
         <option value="openai">OpenAI</option>
         <option value="anthropic">Anthropic (Claude)</option>
@@ -83,7 +83,7 @@
       <button id="setProviderBtn" class="btn-secondary" style="margin-top:8px">Set as Active Provider</button>
       <p class="msg" id="providerMsg"></p>
 
-      <label>Model</label>
+      <label for="modelSelect">Model</label>
       <select id="modelSelect">
         <option value="">Loading...</option>
       </select>
@@ -91,16 +91,16 @@
       <p class="msg" id="modelMsg"></p>
 
       <div id="keyFields">
-        <label>Vault Passphrase</label>
+        <label for="passphrase">Vault Passphrase</label>
         <input id="passphrase" type="password" placeholder="encrypts the key at rest" />
-        <label id="keyLabel">OpenAI API Key</label>
+        <label id="keyLabel" for="providerKey">OpenAI API Key</label>
         <input id="providerKey" type="password" placeholder="sk-..." />
       </div>
 
       <div class="ollama-panel" id="ollamaPanel">
-        <label>Ollama Server URL</label>
+        <label for="ollamaUrl">Ollama Server URL</label>
         <input id="ollamaUrl" type="text" placeholder="http://localhost:11434" />
-        <label>Model</label>
+        <label for="ollamaModel">Model</label>
         <select id="ollamaModel">
           <option value="llama3.1">llama3.1 (default)</option>
         </select>
@@ -118,15 +118,15 @@
       <h2>Channels</h2>
       <p style="color:#64748b; font-size:12px; margin-bottom:12px;">Configure bot tokens for messaging integrations. Telegram also needs TELEGRAM_WEBHOOK_SECRET, a public HTTPS address and a setWebhook call; see "Connect Telegram" in the README. Each new chat must be paired before Wardyn answers it.</p>
 
-      <label>Telegram Bot Token</label>
+      <label for="telegramToken">Telegram Bot Token</label>
       <input id="telegramToken" type="password" placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" />
 
-      <label>Discord Bot Token</label>
+      <label for="discordToken">Discord Bot Token</label>
       <input id="discordToken" type="password" placeholder="MTIz..." />
 
-      <label>Slack Bot Token</label>
+      <label for="slackBotToken">Slack Bot Token</label>
       <input id="slackBotToken" type="password" placeholder="xoxb-..." />
-      <label>Slack Signing Secret</label>
+      <label for="slackSigningSecret">Slack Signing Secret</label>
       <input id="slackSigningSecret" type="password" placeholder="abc123..." />
 
       <button id="saveChannels">Save Channel Tokens</button>
@@ -161,11 +161,11 @@
       <div style="margin-top:12px; border-top:1px solid #1e2d4a; padding-top:12px;">
         <label>Add / Update Secret</label>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-          <input id="secretSkill" placeholder="skill name (e.g. taapi_io_price_retriever_skill)" />
-          <input id="secretKey" placeholder="key name (e.g. TAAPI_API_KEY)" />
+          <input id="secretSkill" aria-label="Skill name" placeholder="skill name (e.g. taapi_io_price_retriever_skill)" />
+          <input id="secretKey" aria-label="Secret key name" placeholder="key name (e.g. TAAPI_API_KEY)" />
         </div>
-        <input id="secretValue" type="password" placeholder="secret value" style="margin-top:6px;" />
-        <label>Vault Passphrase</label>
+        <input id="secretValue" type="password" aria-label="Secret value" placeholder="secret value" style="margin-top:6px;" />
+        <label for="secretPassphrase">Vault Passphrase</label>
         <input id="secretPassphrase" type="password" placeholder="same passphrase used for provider keys" />
         <button id="saveSecretBtn" class="btn-secondary" style="margin-top:8px;">Encrypt & Save Secret</button>
         <p class="msg" id="secretMsg"></p>
@@ -196,13 +196,8 @@ const providerModels = {
     { value: 'gpt-5.4-pro', label: 'GPT-5.4 Pro' },
     { value: 'gpt-5.4-mini', label: 'GPT-5.4 Mini' },
     { value: 'gpt-5.4-nano', label: 'GPT-5.4 Nano' },
-    { value: 'gpt-5-mini', label: 'GPT-5 Mini' },
-    { value: 'gpt-5-nano', label: 'GPT-5 Nano' },
-    { value: 'gpt-5', label: 'GPT-5' },
-    { value: 'gpt-4.1', label: 'GPT-4.1' },
     { value: 'gpt-4o', label: 'GPT-4o' },
     { value: 'gpt-4o-mini', label: 'GPT-4o Mini' },
-    { value: 'o3-mini', label: 'o3-mini' },
   ],
   anthropic: [
     { value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },

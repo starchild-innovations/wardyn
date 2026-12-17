@@ -658,6 +658,148 @@ async function run() {
     assert.match(html, /'claude-opus-5-5'/);
   });
 
+  // ─────── round 74 ───────
+  section("round 74: loop stop, provider errors, Setup models, doctor");
+
+  await test("a model that keeps repeating a refused call ends the turn after a few model calls", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const { paths } = await import("../src/paths.js");
+    let calls = 0;
+    axios.defaults.adapter = async (config: any) => {
+      calls++;
+      const call = { id: `c${calls}`, type: "function", function: { name: "json_transform_skill", arguments: '{"data":"[1]","op":"same"}' } };
+      return { data: { choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [call] } }] }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try {
+      const { runAgentLoop, loopStopText } = await import("../src/orchestrator/agentLoop.js");
+      const { setProviderName } = await import("../src/llm/router.js");
+      setProviderName("ollama");
+      let ran = 0;
+      const tools: any[] = [{ name: "json_transform_skill", description: "json", path: "", execute: async () => { ran++; return "[1]"; } }];
+      const msg = { id: `r74-${Math.random()}`, channel: "websocket", userId: "r74-loop", text: "transform it", ts: Date.now() } as any;
+      const r = await runAgentLoop(msg, tools, "ollama-local", { sessionId: "r74-loop" });
+      assert.strictEqual(r.final, loopStopText("json_transform_skill"));
+      assert.strictEqual(ran, 3, "the first three identical calls run, as before");
+      assert.ok(calls <= 6, `model calls: ${calls}`);
+    } finally {
+      axios.defaults.adapter = savedAdapter;
+      rmSync(paths.config("provider.json"), { force: true });
+    }
+  });
+
+  await test("a refused key, an unknown model and a rate limit get plain messages", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    let status = 401;
+    axios.defaults.adapter = async (config: any) => {
+      const e: any = new Error(`Request failed with status code ${status}`);
+      e.response = { status, data: { error: { message: "provider text" } } };
+      e.config = config;
+      throw e;
+    };
+    const quiet = { e: console.error, w: console.warn };
+    console.error = () => {}; console.warn = () => {};
+    try {
+      const { callLLM } = await import("../src/llm/router.js");
+      const payload: any = { messages: [{ role: "user", content: "hi" }] };
+      await assert.rejects(callLLM(payload, "k", "openai"), /^Error: OpenAI refused the API key \(HTTP 401\)\. Check the OpenAI key on the Setup page/);
+      status = 403;
+      await assert.rejects(callLLM(payload, "k", "anthropic"), /Anthropic refused the API key \(HTTP 403\)/);
+      status = 404;
+      await assert.rejects(callLLM(payload, "k", "openai"), /OpenAI does not know the model "[^"]+" \(HTTP 404\)/);
+      status = 429;
+      await assert.rejects(callLLM(payload, "k", "anthropic"), /Anthropic is limiting requests \(HTTP 429\)/);
+      status = 500;
+      await assert.rejects(callLLM(payload, "k", "openai"), /^Error: \[openai\] provider text$/);
+      // Through the fallback list as well.
+      status = 401;
+      process.env.ANTHROPIC_API_KEY = "k";
+      const err: any = await callLLM(payload, "k").then(() => null, (e: any) => e);
+      assert.ok(err, "every provider failed");
+      assert.match(err.message, /All LLM providers failed:/);
+      assert.match(err.message, /openai: OpenAI refused the API key/);
+      assert.match(err.message, /anthropic: Anthropic refused the API key/);
+      assert.doesNotMatch(err.message, /status code/);
+    } finally {
+      console.error = quiet.e; console.warn = quiet.w;
+      axios.defaults.adapter = savedAdapter;
+      if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = savedKey;
+    }
+  });
+
+  await test("a cut-off reply body is an error and an OpenAI refusal says so, not 'output limit'", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const { openaiProvider } = await import("../src/llm/providers/openai.js");
+    const { anthropicProvider } = await import("../src/llm/providers/anthropic.js");
+    const { ollamaProvider } = await import("../src/llm/providers/ollama.js");
+    let data: any;
+    axios.defaults.adapter = async (config: any) => ({ data, status: 200, statusText: "OK", headers: {}, config }) as any;
+    const payload: any = { messages: [{ role: "user", content: "hi" }] };
+    try {
+      data = '{"choices":[{"message":{"role":"assist';
+      await assert.rejects(openaiProvider.callLLM(payload, "k"), /OpenAI sent a reply Wardyn could not read/);
+      await assert.rejects(ollamaProvider.callLLM(payload, "k"), /Ollama sent a reply Wardyn could not read/);
+      data = '{"content":[{"type":"text","te';
+      await assert.rejects(anthropicProvider.callLLM(payload, "k"), /Anthropic sent a reply Wardyn could not read/);
+      data = { choices: [{ finish_reason: "stop", message: { role: "assistant", content: null, refusal: "I can't help with that." } }] };
+      const r = await openaiProvider.callLLM(payload, "k");
+      assert.deepStrictEqual([r.tool_calls, r.text], [null, "The model declined this request: I can't help with that."]);
+      // An ordinary empty Claude reply is still read (and becomes the notice in the agent loop).
+      data = { stop_reason: "end_turn", content: [] };
+      assert.strictEqual((await anthropicProvider.callLLM(payload, "k")).text, null);
+    } finally {
+      axios.defaults.adapter = savedAdapter;
+    }
+  });
+
+  await test("every model the Setup page offers has a price row", async () => {
+    const { estimateCost } = await import("../src/llm/usageStore.js");
+    const html = readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8");
+    const block = html.slice(html.indexOf("const providerModels"), html.indexOf("let currentModels"));
+    const offered = [...block.matchAll(/value: '([^']+)'/g)].map(m => m[1]);
+    assert.ok(offered.length >= 10, `found ${offered.length}`);
+    const unpriced = offered.filter(m => estimateCost(m, 1000, 1000) === undefined);
+    assert.deepStrictEqual(unpriced, []);
+  });
+
+  await test("npm run doctor reads the vault, memory and database under DATA_DIR", async () => {
+    const { spawnSync } = await import("child_process");
+    const { storeKey } = await import("../src/security/keyVault.js");
+    const prev = process.env.DATA_DIR;
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-doctor-"));
+    try {
+      process.env.DATA_DIR = fresh;
+      storeKey("openai", "sk-test-only", "doctor-pass-phrase");
+      process.env.DATA_DIR = prev;
+      mkdirSync(path.join(fresh, "memory"), { recursive: true });
+      writeFileSync(path.join(fresh, "memory", "SOUL.md"), "soul");
+      writeFileSync(path.join(fresh, "memory", "MEMORY.md"), "memory");
+      const cli = path.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+      const out = spawnSync(process.execPath, [cli, path.join("scripts", "doctor.ts"), "--json"], {
+        cwd: process.cwd(),
+        encoding: "utf8",
+        env: { ...process.env, DATA_DIR: fresh, KEY_PASSPHRASE: "doctor-pass-phrase" },
+        timeout: 60_000,
+      });
+      const text = String(out.stdout);
+      const start = text.indexOf("[\n");
+      assert.ok(start >= 0, `no JSON in doctor output: ${text.slice(0, 400)} ${out.stderr}`);
+      const results: any[] = JSON.parse(text.slice(start));
+      const by = Object.fromEntries(results.map(r => [r.name, r]));
+      assert.strictEqual(by["key vault"].level, "ok", by["key vault"].detail);
+      assert.match(by["key vault"].detail, /openai/);
+      assert.strictEqual(by["memory files"].level, "ok", by["memory files"].detail);
+      assert.strictEqual(by["data dir"].detail, fresh);
+      assert.doesNotMatch(by["sqlite database"].detail, /db=\?/);
+    } finally {
+      process.env.DATA_DIR = prev;
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   // ─────── summary ───────
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {

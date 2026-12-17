@@ -141,14 +141,14 @@ function renderRuntime(list) {
     return `<tr data-key="${esc(s.key)}">
       <td class="key">${esc(s.key)}</td>
       <td class="value">
-        <input type="${inputType}"${minAttr}${maxAttr} value="${esc(val)}" data-key="${esc(s.key)}" />
+        <input type="${inputType}"${minAttr}${maxAttr} value="${esc(val)}" data-key="${esc(s.key)}" aria-label="${esc(s.key)}" />
         <span class="source-badge ${esc(s.source)}">${esc(s.source)}</span>
       </td>
       <td class="readonly-val ${s.default == null ? 'muted' : ''}">${s.default == null ? '—' : esc(s.default)}</td>
       <td class="desc">${esc(s.description)}${bounds.length ? ' <span style="color:#64748b;">(' + bounds.join(', ') + ')</span>' : ''}</td>
       <td style="text-align:right; white-space:nowrap;">
-        <button class="btn-sm primary" data-action="save" data-key="${esc(s.key)}">Save</button>
-        <button class="btn-sm" data-action="reset" data-key="${esc(s.key)}">Reset</button>
+        <button class="btn-sm primary" data-action="save" data-key="${esc(s.key)}" aria-label="Save ${esc(s.key)}">Save</button>
+        <button class="btn-sm" data-action="reset" data-key="${esc(s.key)}" aria-label="Reset ${esc(s.key)}">Reset</button>
       </td>
     </tr>`;
   }).join('');

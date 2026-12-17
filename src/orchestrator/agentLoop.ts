@@ -41,6 +41,14 @@ function loadContext(strategistActive: boolean) {
   return { memory, soul, strategist };
 }
 
+/** Loop-guard refusals in a row after which the turn ends. */
+export const MAX_LOOP_REFUSALS = 3;
+
+/** What the user is told when a turn ends because the model kept repeating a refused call. */
+export function loopStopText(toolName: string): string {
+  return `Stopped: the model kept asking for ${toolName} again after Wardyn's loop guard refused it, so this turn ended here instead of using up your model calls. Try asking in a different way.`;
+}
+
 function sanitizeId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
@@ -176,6 +184,11 @@ export async function runAgentLoop(
 
   let toolResults: ToolResult[] = [];
   let iterations = 0;
+  // Loop-guard refusals in a row in this turn. A model that keeps repeating a
+  // refused call would otherwise spend a model call per refusal until the
+  // iteration limit or the hourly quota stops it.
+  let loopRefusals = 0;
+  let lastLoopRefusal = "";
 
   // Persist the user-turn-with-strategist-flag immediately so the session
   // reflects the new mode even if the first LLM call blows up.
@@ -264,7 +277,10 @@ export async function runAgentLoop(
           const loopCheck = checkLoop(sid, parsed.name, parsed.args, loopConfig);
           if (!loopCheck.allowed) {
             error = `Loop guard: ${loopCheck.reason}`;
+            loopRefusals++;
+            lastLoopRefusal = parsed.name;
           } else {
+            loopRefusals = 0;
             try {
               validateArgs(parsed.args, msg.channel, sid);
               // Inject caller context so skills can detect autonomous execution
@@ -299,6 +315,14 @@ export async function runAgentLoop(
     // doesn't leave the session silently empty. User will at least see the
     // last user turn preserved; assistant partial is appended in catch below.
     saveSession(session);
+
+    if (loopRefusals >= MAX_LOOP_REFUSALS) {
+      const finalText = loopStopText(lastLoopRefusal);
+      log(msg.id, { final: finalText, toolResults });
+      appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
+      saveSession(session);
+      return { final: finalText, toolResults, sessionId: sid };
+    }
   }
 
   const finalText = "Stopped: iteration limit reached.";
