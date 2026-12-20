@@ -838,6 +838,21 @@ async function run() {
     }
   });
 
+  await test("the image download skill refuses addresses that are not on the public internet", async () => {
+    const gray = await import("../skills/grayscale_image_download_skill/index.js");
+    const refused = async (url: string) => gray.execute({ url }).then(() => "it ran", (e: any) => String(e.message));
+    const first = await refused("http://127.0.0.1:9/x.png");
+    if (/ENOENT|not recognized|not found/i.test(first) && !/Refused/.test(first)) {
+      console.log("        (python is not installed here; skipped)");
+      return;
+    }
+    assert.match(first, /Refused: 127\.0\.0\.1 is not a public internet address/);
+    assert.match(await refused("http://localhost:9/x.png"), /Refused: localhost is not a public internet address/);
+    assert.match(await refused("http://169.254.169.254/latest/meta-data/"), /Refused: .* not a public internet address/);
+    assert.match(await refused("http://[::ffff:10.0.0.1]/x.png"), /Refused: .* not a public internet address/);
+    assert.match(await refused("file:///etc/passwd"), /Refused: only http and https/);
+  });
+
   const webFetch = await import("../skills/web_fetch_skill/index.js");
 
   await test("every redirect hop is checked before it is requested", async () => {
