@@ -89,6 +89,9 @@ export function getModelConfig(): Record<string, string> {
 
 export function setModel(provider: string, model: string): void {
   if (!model || typeof model !== "string") throw new Error("model is required");
+  if (typeof provider !== "string" || !Object.prototype.hasOwnProperty.call(providers, provider)) {
+    throw new Error(`Unknown provider. Available: ${Object.keys(providers).join(", ")}`);
+  }
   const cfgDir = paths.config();
   if (!existsSync(cfgDir)) mkdirSync(cfgDir, { recursive: true });
 

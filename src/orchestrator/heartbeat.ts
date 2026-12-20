@@ -247,9 +247,24 @@ function parseCron(cron: string): ParsedSchedule {
   const match = cron.match(/^every\s+(\d+)\s*(m|h|s)$/i);
   if (!match) throw new Error(`Invalid cron format "${cron}". Use "every <N>m", "every <N>h", or "every <N>s".`);
   const value = parseInt(match[1], 10);
+  if (value < 1) throw new Error(`Invalid cron format "${cron}": the number must be 1 or more.`);
   const unit = match[2].toLowerCase();
   const multipliers: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000 };
   return { intervalMs: value * multipliers[unit] };
+}
+
+/**
+ * Why a job's schedule cannot be used, or null when it can. A job saved with
+ * a schedule the parser refuses would be listed as on and never run.
+ */
+export function scheduleError(cron: unknown): string | null {
+  if (typeof cron !== "string") return `cron must be text such as "every 30m".`;
+  try {
+    parseCron(cron);
+    return null;
+  } catch (err: any) {
+    return err.message;
+  }
 }
 
 /** Load enabled heartbeat jobs from SQLite. */

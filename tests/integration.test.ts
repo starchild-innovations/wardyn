@@ -709,6 +709,19 @@ async function run() {
       try { startHeartbeat([], [], () => "").shutdown(); } finally { globalThis.setInterval = real; }
       assert.deepStrictEqual(periods, [60_000]);
     });
+
+    await test("a job schedule the scheduler cannot read is refused when the job is saved", async () => {
+      const { scheduleError } = await import("../src/orchestrator/heartbeat.js");
+      for (const ok of ["every 30m", "every 1h", "EVERY 45 s"]) assert.strictEqual(scheduleError(ok), null, ok);
+      for (const bad of ["0 9 * * *", "not a cron", "every 0m", "every 5m ", "", 30, null]) {
+        assert.match(String(scheduleError(bad)), /cron/i, JSON.stringify(bad));
+      }
+      // Both the create and the edit route check it before saving.
+      const gateway = fsMod.readFileSync(path.join(home, "src", "Gateway.ts"), "utf8");
+      const route = (verb: string, p: string) => gateway.slice(gateway.indexOf(`app.${verb}("${p}"`)).split("\napp.")[0];
+      assert.match(route("post", "/api/heartbeat/jobs"), /scheduleError\(cron\)[\s\S]*createJob\(/);
+      assert.match(route("put", "/api/heartbeat/jobs/:name"), /scheduleError\(cron\)[\s\S]*updateJob\(/);
+    });
     fsMod.rmSync(tmp, { recursive: true, force: true });
   }
 

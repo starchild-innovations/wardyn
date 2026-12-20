@@ -2,6 +2,7 @@ import { promises as fs, constants } from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
+import { assertNotInDotGit } from "../../src/security/dotGitGuard.js";
 
 /* ────────────────────── parameters ────────────────────── */
 
@@ -128,6 +129,20 @@ async function safePath(filePath: string): Promise<string> {
   }
 }
 
+/**
+ * safePath for the actions that change something (write, append, mkdir,
+ * delete, rename, copy). It also refuses any path inside a `.git` folder:
+ * a `.git/config` or hook written there names a program that git runs the
+ * next time the git skill is used on that folder.
+ */
+async function changeablePath(filePath: string): Promise<string> {
+  if (typeof filePath === "string") assertNotInDotGit(filePath);
+  const full = await safePath(filePath);
+  // Checked again after links are resolved.
+  assertNotInDotGit(path.relative(process.cwd(), full));
+  return full;
+}
+
 /* ────────────────────── structured response ────────────────────── */
 
 interface FsResult {
@@ -225,7 +240,7 @@ async function doAction(action: string, args: any): Promise<string> {
       if (byteLen > MAX_WRITE_BYTES) {
         throw new Error(`Content too large (${byteLen} bytes, max ${MAX_WRITE_BYTES})`);
       }
-      const full = await safePath(args.filePath);
+      const full = await changeablePath(args.filePath);
       await atomicWrite(full, data, encoding);
       return ok("write", { path: args.filePath, bytes: byteLen });
     }
@@ -237,7 +252,7 @@ async function doAction(action: string, args: any): Promise<string> {
       if (byteLen > MAX_WRITE_BYTES) {
         throw new Error(`Content too large (${byteLen} bytes, max ${MAX_WRITE_BYTES})`);
       }
-      const full = await safePath(args.filePath);
+      const full = await changeablePath(args.filePath);
       await fs.mkdir(path.dirname(full), { recursive: true });
       await fs.appendFile(full, data, encoding);
       const stat = await fs.stat(full);
@@ -291,14 +306,14 @@ async function doAction(action: string, args: any): Promise<string> {
 
     /* ── mkdir ── */
     case "mkdir": {
-      const full = await safePath(args.filePath);
+      const full = await changeablePath(args.filePath);
       await fs.mkdir(full, { recursive: true });
       return ok("mkdir", { path: args.filePath });
     }
 
     /* ── delete ── */
     case "delete": {
-      const full = await safePath(args.filePath);
+      const full = await changeablePath(args.filePath);
       const stat = await fs.stat(full);
       if (stat.isDirectory()) {
         await fs.rm(full, { recursive: true });
@@ -311,8 +326,8 @@ async function doAction(action: string, args: any): Promise<string> {
     /* ── rename ── */
     case "rename": {
       if (!args.destPath) throw new Error("destPath is required for rename");
-      const srcFull = await safePath(args.filePath);
-      const destFull = await safePath(args.destPath);
+      const srcFull = await changeablePath(args.filePath);
+      const destFull = await changeablePath(args.destPath);
       await fs.mkdir(path.dirname(destFull), { recursive: true });
       await fs.rename(srcFull, destFull);
       return ok("rename", { path: args.filePath, data: { dest: args.destPath } });
@@ -321,8 +336,8 @@ async function doAction(action: string, args: any): Promise<string> {
     /* ── copy ── */
     case "copy": {
       if (!args.destPath) throw new Error("destPath is required for copy");
-      const srcFull = await safePath(args.filePath);
-      const destFull = await safePath(args.destPath);
+      const srcFull = await changeablePath(args.filePath);
+      const destFull = await changeablePath(args.destPath);
       const stat = await fs.stat(srcFull);
       if (stat.size > MAX_WRITE_BYTES) {
         throw new Error(`File too large to copy (${stat.size} bytes, max ${MAX_WRITE_BYTES})`);

@@ -124,6 +124,16 @@ offered to the model unless `ALLOW_UNSUPERVISED_SKILLS` names them (for example
 `ALLOW_UNSUPERVISED_SKILLS=email_skill`, or `all`). The Skills page marks the ones that are off.
 Read the rest of this section before you turn one on.
 
+**Leaving them off does not make the other skills a sandbox.** The file, git, database, browser
+and web skills still act as the same operating-system user as Wardyn; each is held only by the
+checks its description lists. One known way to combine two of them into running a command is
+closed: the file skill no longer writes, moves or deletes anything inside a `.git` folder, and the
+git skill runs no hooks, pins the settings through which a repository's own config names a
+program (file-system monitor, signing, credential helper), fetches nothing, and refuses a
+repository whose config names a filter, diff or merge program or another work tree. The database
+skill refuses `ATTACH`, `VACUUM INTO` and the `sqlite3` functions that read or write other files.
+Treat these as fixes for known routes, not as proof that there are no others.
+
 When on, `exec_skill` and `code_runner_skill` run code that the model writes, as soon as it
 asks, with no approval step. The code runs as the same operating-system user as Wardyn. Wardyn's
 environment variables are not passed to it, but a text filter is all that stands between it and

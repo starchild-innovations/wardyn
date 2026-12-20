@@ -1,5 +1,7 @@
 import { execFile } from "child_process";
 import { mkdirSync } from "fs";
+import os from "os";
+import crypto from "crypto";
 import path from "path";
 
 export const parameters = {
@@ -39,6 +41,80 @@ const MAX_OUTPUT = 20000; // chars
 
 // Blocked git commands that could be destructive or escape sandbox
 const BLOCKED_ACTIONS = new Set(["push", "pull", "fetch", "remote", "clone", "submodule", "rebase", "reset"]);
+
+/* ────────────────────── settings a repository cannot change ────────────────────── */
+
+// A folder that does not exist, so git never finds a hook to run.
+const NO_HOOKS_DIR = path
+  .join(os.tmpdir(), `wardyn-no-hooks-${crypto.randomBytes(8).toString("hex")}`)
+  .replace(/\\/g, "/");
+
+/**
+ * A repository's own config (.git/config) can name programs for git to run:
+ * a file-system monitor, hooks, a signing program. Anything able to write
+ * that file could then run a program through this skill. These settings go
+ * on git's command line, which wins over the repository's config.
+ */
+export const PINNED_CONFIG: readonly string[] = [
+  "core.fsmonitor=false",              // no file-system monitor program
+  `core.hooksPath=${NO_HOOKS_DIR}`,    // no hooks
+  "safe.bareRepository=explicit",      // a folder that only looks like a bare repository is not used
+  "commit.gpgSign=false",              // no signing program
+  "log.showSignature=false",           // no signature-checking program
+  "credential.helper=",                // no credential program
+  "core.askPass=",
+  "submodule.recurse=false",           // git is not run inside submodules
+  "diff.ignoreSubmodules=all",
+  "diff.submodule=short",
+  "status.submoduleSummary=false",
+  "gc.auto=0",                         // no housekeeping run after a commit
+  "maintenance.auto=false",
+];
+
+/** The options that go before every git command this skill runs. */
+export function pinnedArgs(): string[] {
+  return ["--no-pager", ...PINNED_CONFIG.flatMap(setting => ["-c", setting])];
+}
+
+// Settings under names the repository chooses, which cannot be pinned above:
+// filter, diff and merge programs, and a work tree somewhere else.
+const REFUSED_REPO_KEYS: RegExp[] = [
+  /^filter\..*\.(clean|smudge|process)$/i,
+  /^diff\..*\.(command|textconv)$/i,
+  /^diff\.external$/i,
+  /^merge\..*\.driver$/i,
+  /^core\.worktree$/i,
+  /^extensions\.worktreeconfig$/i,
+];
+
+/** The names in a repository's own config that make this skill refuse it. */
+export function refusedRepoKeys(names: string[]): string[] {
+  return [...new Set(names.filter(name => REFUSED_REPO_KEYS.some(re => re.test(name))))];
+}
+
+/**
+ * Reads the names set in the repository's own config (included files too)
+ * and refuses the repository when one of them names a program for git to run
+ * or moves the work tree. Reading the config runs nothing.
+ */
+async function assertRepoConfigSafe(cwd: string): Promise<void> {
+  let listed: string;
+  try {
+    listed = await runGit(["config", "--local", "--includes", "--list", "--name-only", "-z"], cwd);
+  } catch (err: any) {
+    if (/inside a git repository|not a git repository/i.test(err.message)) {
+      throw new Error("fatal: not a git repository (git is not allowed to look above the sandbox for one)");
+    }
+    throw new Error(`Git was not run, because this repository's config could not be read: ${err.message}`);
+  }
+  const refused = refusedRepoKeys(listed.split("\0").map(name => name.trim()).filter(Boolean));
+  if (refused.length > 0) {
+    throw new Error(
+      `Git was not run: this repository's own config sets ${refused.join(", ")}, ` +
+      "which names a program for git to run or moves its work tree. Remove that setting to use the git skill here."
+    );
+  }
+}
 
 /* ────────────────────── path safety ────────────────────── */
 
@@ -87,7 +163,7 @@ export async function execute(args: any): Promise<string> {
 
     switch (action) {
       case "status":
-        gitArgs = ["status", "--porcelain", "-b"];
+        gitArgs = ["status", "--porcelain", "-b", "--ignore-submodules=all"];
         break;
 
       case "log": {
@@ -97,7 +173,7 @@ export async function execute(args: any): Promise<string> {
       }
 
       case "diff": {
-        gitArgs = ["diff", "--stat"];
+        gitArgs = ["diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"];
         if (args.filePath) gitArgs.push("--", plainArg(args.filePath, "filePath"));
         break;
       }
@@ -134,7 +210,7 @@ export async function execute(args: any): Promise<string> {
         if (!args.message || typeof args.message !== "string") {
           throw new Error("message is required for commit");
         }
-        gitArgs = ["commit", "-m", args.message];
+        gitArgs = ["commit", "--no-gpg-sign", "-m", args.message];
         break;
       }
 
@@ -162,13 +238,13 @@ export async function execute(args: any): Promise<string> {
 
       case "blame": {
         if (!args.filePath) throw new Error("filePath is required for blame");
-        gitArgs = ["blame", "--porcelain", "--", plainArg(args.filePath, "filePath")];
+        gitArgs = ["blame", "--porcelain", "--no-textconv", "--", plainArg(args.filePath, "filePath")];
         break;
       }
 
       case "show": {
         const ref = plainArg(args.ref || "HEAD", "ref");
-        gitArgs = ["show", "--stat", "--no-color", ref, "--"];
+        gitArgs = ["show", "--stat", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--"];
         break;
       }
 
@@ -176,6 +252,7 @@ export async function execute(args: any): Promise<string> {
         throw new Error(`Unknown action: ${action}`);
     }
 
+    await assertRepoConfigSafe(cwd);
     const output = await runGit(gitArgs, cwd);
     const truncated = output.length > MAX_OUTPUT;
 
@@ -194,7 +271,7 @@ export async function execute(args: any): Promise<string> {
 /* ────────────────────── helpers ────────────────────── */
 
 // What git needs from the environment to run; Wardyn's secrets and provider
-// keys are left out, since a repository's hooks run with git's environment.
+// keys are left out, since any program git starts gets git's environment.
 const GIT_ENV_KEEP = new Set([
   "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
   "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
@@ -211,13 +288,19 @@ export function gitEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
   // above it, which is Wardyn's own checkout when Wardyn runs from a clone.
   env.GIT_CEILING_DIRECTORIES = path.dirname(path.resolve(SANDBOX_DIR));
   env.GIT_TERMINAL_PROMPT = "0";
+  // No transport at all: nothing is fetched, also not when a repository's
+  // config says missing objects come from a "remote" that is really a command.
+  env.GIT_ALLOW_PROTOCOL = "none";
+  env.GIT_NO_LAZY_FETCH = "1";
+  // ":" is git's name for "no editor".
+  env.GIT_EDITOR = ":";
   return env;
 }
 
 function runGit(args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
     mkdirSync(SANDBOX_DIR, { recursive: true });
-    execFile("git", args, { timeout: TIMEOUT, maxBuffer: 5 * 1024 * 1024, cwd, env: gitEnv() }, (err, stdout, stderr) => {
+    execFile("git", [...pinnedArgs(), ...args], { timeout: TIMEOUT, maxBuffer: 5 * 1024 * 1024, cwd, env: gitEnv() }, (err, stdout, stderr) => {
       if (err) {
         const msg = stderr?.trim() || err.message;
         return reject(new Error(msg));

@@ -1,6 +1,6 @@
 import { Message, Attachment, ToolCall, ToolResult, SkillMeta, OnStream } from "../types.js";
 import { readFileSync, appendFileSync, mkdirSync, existsSync } from "fs";
-import { offeredSkills } from "../security/unsupervisedSkills.js";
+import { offeredSkills, isSkillOff, skillOffMessage } from "../security/unsupervisedSkills.js";
 import path from "path";
 import { callLLM } from "../llm/router.js";
 import { readAttachmentContent } from "../uploads/uploadHandler.js";
@@ -45,9 +45,16 @@ function loadContext(strategistActive: boolean) {
 /** Loop-guard refusals in a row after which the turn ends. */
 export const MAX_LOOP_REFUSALS = 3;
 
+/** Why a tool call was refused before it ran. */
+export type RefusalKind = "loop" | "off" | "missing" | "quota";
+
 /** What the user is told when a turn ends because the model kept repeating a refused call. */
-export function loopStopText(toolName: string): string {
-  return `Stopped: the model kept asking for ${toolName} again after Wardyn's loop guard refused it, so this turn ended here instead of using up your model calls. Try asking in a different way.`;
+export function loopStopText(toolName: string, kind: RefusalKind = "loop"): string {
+  const spared = "this turn ended here instead of using up your model calls";
+  if (kind === "off") return `Stopped: the model kept asking for ${toolName}, and ${skillOffMessage(toolName)}. So ${spared}.`;
+  if (kind === "quota") return `Stopped: the model kept asking for ${toolName}, which has used up its hourly limit. So ${spared}. Try again later.`;
+  if (kind === "missing") return `Stopped: the model kept asking for ${toolName}, and Wardyn has no tool by that name. So ${spared}. Try asking in a different way.`;
+  return `Stopped: the model kept asking for ${toolName} again after Wardyn's loop guard refused it, so ${spared}. Try asking in a different way.`;
 }
 
 function sanitizeId(id: string): string {
@@ -188,11 +195,13 @@ export async function runAgentLoop(
 
   let toolResults: ToolResult[] = [];
   let iterations = 0;
-  // Loop-guard refusals in a row in this turn. A model that keeps repeating a
-  // refused call would otherwise spend a model call per refusal until the
-  // iteration limit or the hourly quota stops it.
+  // Refusals in a row in this turn: by the loop guard, by the skill's hourly
+  // limit, or because the tool is off or does not exist. A model that keeps repeating a refused call would
+  // otherwise spend a model call per refusal until the iteration limit or the
+  // hourly quota stops it.
   let loopRefusals = 0;
   let lastLoopRefusal = "";
+  let lastRefusalKind: RefusalKind = "loop";
 
   // Persist the user-turn-with-strategist-flag immediately so the session
   // reflects the new mode even if the first LLM call blows up.
@@ -266,12 +275,21 @@ export async function runAgentLoop(
       const startTime = Date.now();
 
       if (!skill?.execute) {
-        error = "Tool not found";
+        // A skill that is installed but off is named as such, so the model
+        // (and the user, in the tool result) can see why nothing ran.
+        const off = isSkillOff(parsed.name) && installed.some(t => t.name === parsed.name);
+        error = off ? `Skill is off: ${skillOffMessage(parsed.name)}` : "Tool not found";
+        loopRefusals++;
+        lastLoopRefusal = parsed.name;
+        lastRefusalKind = off ? "off" : "missing";
       } else {
         // Per-user skill quota check (expensive skills only)
         const skillQuota = checkSkillQuota(msg.userId, parsed.name);
         if (!skillQuota.allowed) {
           error = `Quota exceeded: ${parsed.name} is rate-limited (${skillQuota.remaining} remaining this hour)`;
+          loopRefusals++;
+          lastLoopRefusal = parsed.name;
+          lastRefusalKind = "quota";
         } else {
           // Loop guard: detect repeated identical calls
           // Heartbeat jobs make many legitimate tool calls — use relaxed limits
@@ -283,6 +301,7 @@ export async function runAgentLoop(
             error = `Loop guard: ${loopCheck.reason}`;
             loopRefusals++;
             lastLoopRefusal = parsed.name;
+            lastRefusalKind = "loop";
           } else {
             loopRefusals = 0;
             try {
@@ -321,7 +340,7 @@ export async function runAgentLoop(
     saveSession(session);
 
     if (loopRefusals >= MAX_LOOP_REFUSALS) {
-      const finalText = loopStopText(lastLoopRefusal);
+      const finalText = loopStopText(lastLoopRefusal, lastRefusalKind);
       log(msg.id, { final: finalText, toolResults });
       appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
       saveSession(session);

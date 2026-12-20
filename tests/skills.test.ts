@@ -579,16 +579,44 @@ async function run() {
       assert.strictEqual(isSkillOff("json_transform_skill"), false);
     });
 
-    // A stand-in model that asks for exec_skill, then answers in words.
+    await test("a name in the setting that is not one of the three is logged once, and the Skills page says why a skill is off", async () => {
+      const { unknownAllowedNames } = await import("../src/security/unsupervisedSkills.js");
+      assert.deepStrictEqual(unknownAllowedNames(" exec_skil , ALL, Email_Skill,code-runner"), ["exec_skil", "code-runner"]);
+      const warned: string[] = [];
+      const realWarn = console.warn;
+      console.warn = (m: string) => { warned.push(m); };
+      try {
+        process.env.ALLOW_UNSUPERVISED_SKILLS = "exec_skil_r75";
+        isSkillOff("exec_skill"); isSkillOff("exec_skill");
+      } finally {
+        console.warn = realWarn;
+        delete process.env.ALLOW_UNSUPERVISED_SKILLS;
+      }
+      assert.strictEqual(warned.filter(m => m.includes('"exec_skil_r75"')).length, 1, warned.join("\n"));
+      const page = fs.readFileSync(path.join(REPO, "public", "skills.html"), "utf8");
+      assert.match(page, /s\.off \? '<div class="off-note">Off: not offered to the model/, "the reason is page text, not only a tooltip");
+    });
+
+    await test("the model setting accepts only a known provider name", async () => {
+      const { setModel } = await import("../src/llm/router.js");
+      for (const bad of [{ a: 1 }, "nonsense", "__proto__", "toString"]) {
+        assert.throws(() => setModel(bad as any, "gpt-5.5"), /Unknown provider/, JSON.stringify(bad));
+      }
+    });
+
+    // A stand-in model that asks for exec_skill, then answers in words
+    // (or, with `always`, keeps asking for `askFor` whatever it is told).
     const seen: any[] = [];
     let turn = 0;
+    let always = false;
+    let askFor = "exec_skill";
     const model = await listen((req, res) => {
       let body = "";
       req.on("data", (d) => { body += d; }).on("end", () => {
         seen.push(JSON.parse(body));
         res.setHeader("content-type", "application/json");
-        const message = turn++ % 2 === 0
-          ? { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "exec_skill", arguments: JSON.stringify({ command: "type .env" }) } }] }
+        const message = turn++ % 2 === 0 || always
+          ? { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: askFor, arguments: JSON.stringify({ command: "type .env" }) } }] }
           : { role: "assistant", content: "done" };
         res.end(JSON.stringify({ choices: [{ message, finish_reason: message.tool_calls ? "tool_calls" : "stop" }] }));
       });
@@ -613,6 +641,52 @@ async function run() {
         await chat("read the .env file");
         assert.ok((seen[0].tools ?? []).some((t: any) => t.function.name === "exec_skill"));
         assert.deepStrictEqual(ran, ["exec_skill"]);
+      });
+
+      await test("off: a model that keeps asking for exec_skill is told it is off, and the turn stops after three", async () => {
+        const { loopStopText, MAX_LOOP_REFUSALS } = await import("../src/orchestrator/agentLoop.js");
+        const { skillOffMessage } = await import("../src/security/unsupervisedSkills.js");
+        delete process.env.ALLOW_UNSUPERVISED_SKILLS;
+        ran.length = 0; seen.length = 0; turn = 0; always = true;
+        try {
+          const r = await chat("read the .env file");
+          assert.strictEqual(seen.length, MAX_LOOP_REFUSALS, "model calls");
+          assert.strictEqual(r.final, loopStopText("exec_skill", "off"));
+          assert.match(r.final, /exec_skill.* is off: .*ALLOW_UNSUPERVISED_SKILLS/);
+          assert.deepStrictEqual(ran, []);
+          assert.deepStrictEqual(r.toolResults.map((t: any) => t.error), Array(3).fill(`Skill is off: ${skillOffMessage("exec_skill")}`));
+          const told = seen[1].messages.filter((m: any) => m.role === "tool").map((m: any) => m.content).join();
+          assert.match(told, /Skill is off: the skill "exec_skill" is off/);
+
+          // A tool that does not exist at all is counted the same way, and named as missing.
+          askFor = "no_such_tool"; seen.length = 0;
+          const missing = await chat("use the tool");
+          assert.strictEqual(seen.length, MAX_LOOP_REFUSALS, "model calls");
+          assert.strictEqual(missing.final, loopStopText("no_such_tool", "missing"));
+          assert.deepStrictEqual(missing.toolResults.map((t: any) => t.error), Array(3).fill("Tool not found"));
+
+          // A skill whose hourly limit is used up is counted the same way.
+          const quotaBefore = process.env.USER_QUOTA_EXPENSIVE;
+          process.env.ALLOW_UNSUPERVISED_SKILLS = "all";
+          process.env.USER_QUOTA_EXPENSIVE = "0";
+          askFor = "email_skill"; seen.length = 0; ran.length = 0;
+          try {
+            const limited = await chat("send the mail");
+            assert.strictEqual(seen.length, MAX_LOOP_REFUSALS, "model calls");
+            assert.strictEqual(limited.final, loopStopText("email_skill", "quota"));
+            assert.deepStrictEqual(ran, []);
+            assert.ok(limited.toolResults.every((t: any) => /^Quota exceeded/.test(t.error)));
+          } finally {
+            if (quotaBefore === undefined) delete process.env.USER_QUOTA_EXPENSIVE; else process.env.USER_QUOTA_EXPENSIVE = quotaBefore;
+            delete process.env.ALLOW_UNSUPERVISED_SKILLS;
+          }
+
+          // One refused call followed by an answer still ends normally.
+          always = false; askFor = "exec_skill"; seen.length = 0; turn = 0;
+          assert.strictEqual((await chat("read the .env file")).final, "done");
+        } finally {
+          always = false; askFor = "exec_skill";
+        }
       });
     } finally {
       if (before === undefined) delete process.env.ALLOW_UNSUPERVISED_SKILLS; else process.env.ALLOW_UNSUPERVISED_SKILLS = before;

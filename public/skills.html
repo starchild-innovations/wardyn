@@ -24,6 +24,7 @@
     .secrets-badge.ok { background: #166534; color: #86efac; }
     .secrets-badge.missing { background: #7f1d1d; color: #fca5a5; }
     .secrets-badge.none { background: var(--border); color: var(--text-muted); }
+    .off-note { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
 
     .build-row { display: grid; grid-template-columns: 1fr 200px; gap: 12px; align-items: end; }
 
@@ -212,7 +213,7 @@ async function loadSkills() {
       if (s.off) secretsBadge += '<span class="secrets-badge none" title="Not offered to the model: it runs without an approval step. To turn it on, name it in ALLOW_UNSUPERVISED_SKILLS (README, Important: code execution).">off</span>';
       return `<tr>
         <td class="skill-name">${esc(s.name)}${secretsBadge}</td>
-        <td>${esc(summary(s.name, s.description))}</td>
+        <td>${s.off ? '<div class="off-note">Off: not offered to the model, because it runs without an approval step. To turn it on, name it in ALLOW_UNSUPERVISED_SKILLS (README, "Important: code execution").</div>' : ''}${esc(summary(s.name, s.description))}</td>
         <td><span class="skill-status ${s.hasExecute && !s.off ? 'active' : 'inactive'}"></span></td>
         <td>${prot
           ? '<span class="protected">built-in</span>'

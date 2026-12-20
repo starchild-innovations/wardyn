@@ -16,7 +16,7 @@ import { startWhatsapp, isWhatsappRunning } from "./channels/whatsapp.js";
 import { sendSlackReply, extractSlackChannelId, isSlackBotMessage, isSlackUrlVerification, isSlackMessageEvent, getSlackSigningSecret, verifySlackSignature } from "./channels/slack.js";
 import { loadChannelConfig, saveChannelConfig, getMaskedConfig, clearChannelConfigCache, migrateChannelSecrets } from "./channels/channelConfig.js";
 import { attachWebSocket } from "./channels/websocket.js";
-import { loadHeartbeatConfig, startHeartbeat, getHeartbeatHealth, type HeartbeatController } from "./orchestrator/heartbeat.js";
+import { loadHeartbeatConfig, startHeartbeat, getHeartbeatHealth, scheduleError, type HeartbeatController } from "./orchestrator/heartbeat.js";
 import { seedFromJson, listJobs, getJob, createJob, updateJob, deleteJob } from "./orchestrator/heartbeatStore.js";
 import { listSessions, loadSession, cleanExpiredSessions, searchSessions, setThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "./orchestrator/sessionStore.js";
 import { pushCanvas, listCanvas, getCanvas, clearCanvas, pruneCanvas, type CanvasKind } from "./orchestrator/canvasStore.js";
@@ -222,12 +222,17 @@ app.post("/api/setup/store-key", requireAuth, (req, res) => {
   if (!passphrase || !apiKey) {
     return res.status(400).json({ ok: false, error: "passphrase and key required" });
   }
+  if (typeof passphrase !== "string" || typeof apiKey !== "string" || typeof providerName !== "string") {
+    return res.status(400).json({ ok: false, error: "provider, key and passphrase must be text" });
+  }
   try {
     storeKey(providerName, apiKey, passphrase);
     keyCache.invalidate();
     res.json({ ok: true, provider: providerName });
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err.message });
+    // A wrong passphrase for the existing vault is the caller's mistake, not the server's.
+    const wrongPassphrase = /Failed to decrypt existing vault/.test(err.message);
+    res.status(wrongPassphrase ? 400 : 500).json({ ok: false, error: wrongPassphrase ? "Wrong passphrase for the existing key vault." : err.message });
   }
 });
 
@@ -964,6 +969,8 @@ app.post("/api/heartbeat/jobs", requireAuth, (req, res) => {
   if (!name || !cron || !prompt) {
     return res.status(400).json({ ok: false, error: "name, cron, and prompt are required" });
   }
+  const badSchedule = scheduleError(cron);
+  if (badSchedule) return res.status(400).json({ ok: false, error: badSchedule });
   if (getJob(name)) {
     return res.status(409).json({ ok: false, error: `Job "${name}" already exists` });
   }
@@ -981,6 +988,10 @@ app.post("/api/heartbeat/jobs", requireAuth, (req, res) => {
 
 app.put("/api/heartbeat/jobs/:name", requireAuth, (req, res) => {
   const { cron, prompt, enabled, mode, scanWindowMs } = req.body;
+  if (cron !== undefined) {
+    const badSchedule = scheduleError(cron);
+    if (badSchedule) return res.status(400).json({ ok: false, error: badSchedule });
+  }
   const updated = updateJob(req.params.name, { cron, prompt, enabled, mode, scanWindowMs });
   if (!updated) return res.status(404).json({ ok: false, error: "Job not found" });
 

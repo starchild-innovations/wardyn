@@ -635,6 +635,209 @@ async function run() {
     assert.strictEqual(fsMod.existsSync(out), false);
   });
 
+  // ─────── round 75: a repository's own config must not start a program ───────
+  const { isDotGitName, hasDotGitSegment } = await import("../src/security/dotGitGuard.js");
+  const fileSkill = await import("../skills/filesystem_skill/index.js");
+  const { execFileSync } = await import("child_process");
+  const DOT_GIT_SPELLINGS = [".git", ".GIT", ".Git", ".git.", ".git ", ".git. .", ".git::$INDEX_ALLOCATION", ".git:stream", "GIT~1", "git~1", "git~12", ".g\u200cit"];
+
+  test("every spelling the file system would read as .git counts as .git", () => {
+    for (const name of DOT_GIT_SPELLINGS) assert.strictEqual(isDotGitName(name), true, JSON.stringify(name));
+    for (const name of [".gitignore", ".github", ".gitattributes", "git", "dotgit", ".git2", "x.git", "git~", ".gi"]) {
+      assert.strictEqual(isDotGitName(name), false, name);
+    }
+    assert.strictEqual(hasDotGitSegment("repo\\.GIT \\hooks/pre-commit"), true);
+    assert.strictEqual(hasDotGitSegment("repo/src/.gitignore"), false);
+  });
+
+  await test("the filesystem skill changes nothing inside a .git folder, and still reads there", async () => {
+    const name = `r75_dotgit_${Date.now()}`;
+    const dir = pathMod.join(process.cwd(), "sandbox", name);
+    fsMod.mkdirSync(pathMod.join(dir, ".git", "hooks"), { recursive: true });
+    fsMod.writeFileSync(pathMod.join(dir, ".git", "config"), "[core]\n\tbare = false\n");
+    fsMod.writeFileSync(pathMod.join(dir, "plain.txt"), "plain");
+    const call = async (args: any) => JSON.parse(await fileSkill.execute(args));
+    try {
+      for (const spelling of DOT_GIT_SPELLINGS) {
+        const inside = `${name}/${spelling}/config`;
+        for (const args of [
+          { action: "write", filePath: inside, data: "[core]\n\tfsmonitor = x\n" },
+          { action: "append", filePath: inside, data: "x" },
+          { action: "mkdir", filePath: `${name}/${spelling}` },
+          { action: "mkdir", filePath: `${name}/sub/${spelling}/hooks` },
+          { action: "delete", filePath: inside },
+          { action: "rename", filePath: `${name}/plain.txt`, destPath: inside },
+          { action: "rename", filePath: inside, destPath: `${name}/moved.txt` },
+          { action: "rename", filePath: `${name}/plain.txt`, destPath: `${name}/${spelling}` },
+          { action: "copy", filePath: `${name}/plain.txt`, destPath: `${name}/${spelling}/hooks/pre-commit` },
+          { action: "write", filePath: pathMod.join(dir, spelling, "config"), data: "x" },
+          { action: "write", filePath: `sandbox/${name}/${spelling}/config`, data: "x" },
+        ]) {
+          const r = await call(args);
+          assert.strictEqual(r.status, "error", JSON.stringify(args));
+          assert.match(r.error, /inside a \.git folder/, JSON.stringify(args));
+        }
+      }
+      assert.strictEqual(fsMod.readFileSync(pathMod.join(dir, ".git", "config"), "utf8"), "[core]\n\tbare = false\n");
+      assert.deepStrictEqual(fsMod.readdirSync(pathMod.join(dir, ".git")).sort(), ["config", "hooks"]);
+      assert.deepStrictEqual(fsMod.readdirSync(dir).sort(), [".git", "plain.txt"]);
+      // Reading there, and ordinary names that only begin with .git, work as before.
+      assert.strictEqual((await call({ action: "read", filePath: `${name}/.git/config` })).status, "ok");
+      assert.strictEqual((await call({ action: "list", filePath: `${name}/.git` })).status, "ok");
+      assert.strictEqual((await call({ action: "write", filePath: `${name}/.gitignore`, data: "node_modules\n" })).status, "ok");
+      assert.strictEqual((await call({ action: "write", filePath: `${name}/.github/x.yml`, data: "a: 1\n" })).status, "ok");
+    } finally {
+      fsMod.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test("the git skill runs no program that a repository's own config or hooks name", async () => {
+    const name = `r75_repo_${Date.now()}`;
+    const dir = pathMod.join(process.cwd(), "sandbox", name);
+    const marker = pathMod.join(os.tmpdir(), `wardyn-r75-marker-${Date.now()}.txt`).replace(/\\/g, "/");
+    const plainGit = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", env: gitSkill.gitEnv() }).toString();
+    const ran = () => (fsMod.existsSync(marker) ? fsMod.readFileSync(marker, "utf8") : "");
+    const skill = async (args: any) => JSON.parse(await gitSkill.execute({ ...args, repoPath: name }));
+    fsMod.mkdirSync(dir, { recursive: true });
+    try {
+      plainGit("init", "-q", ".");
+      plainGit("config", "user.name", "Round 75");
+      plainGit("config", "user.email", "r75@example.invalid");
+      plainGit("config", "commit.gpgSign", "false");
+      fsMod.writeFileSync(pathMod.join(dir, "a.txt"), "one\n");
+      plainGit("add", "a.txt");
+      plainGit("commit", "-q", "-m", "first");
+
+      // The bait: a file-system monitor command and hooks that each leave a line in the marker file.
+      plainGit("config", "core.fsmonitor", `echo fsmonitor >> '${marker}' #`);
+      for (const hook of ["pre-commit", "post-commit", "commit-msg", "post-checkout", "post-index-change", "reference-transaction"]) {
+        const file = pathMod.join(dir, ".git", "hooks", hook);
+        fsMod.writeFileSync(file, `#!/bin/sh\necho ${hook} >> '${marker}'\n`);
+        fsMod.chmodSync(file, 0o755);
+      }
+
+      // Plain git does run them, so the bait is live on this computer.
+      plainGit("status", "--porcelain");
+      assert.match(ran(), /fsmonitor/, "plain git status runs the fsmonitor command");
+      fsMod.rmSync(marker, { force: true });
+      plainGit("commit", "-q", "--allow-empty", "-m", "control");
+      assert.match(ran(), /pre-commit/, "plain git commit runs the hook");
+      fsMod.rmSync(marker, { force: true });
+
+      // Through the skill, nothing runs.
+      fsMod.writeFileSync(pathMod.join(dir, "a.txt"), "one\ntwo\n");
+      fsMod.writeFileSync(pathMod.join(dir, "b.txt"), "new\n");
+      const steps: any[] = [
+        { action: "status" }, { action: "diff" }, { action: "add", files: ["."] },
+        { action: "commit", message: "second" }, { action: "log" }, { action: "show" },
+        { action: "blame", filePath: "a.txt" }, { action: "branch", branch: "r75-side" },
+        { action: "checkout", branch: "r75-side" }, { action: "checkout", branch: "r75-new", createBranch: true },
+        { action: "branch" },
+      ];
+      for (const step of steps) {
+        const r = await skill(step);
+        assert.strictEqual(r.status, "ok", `${JSON.stringify(step)}: ${r.error}`);
+        assert.strictEqual(ran(), "", `after ${JSON.stringify(step)} the marker holds: ${ran()}`);
+      }
+      assert.match((await skill({ action: "log" })).output, /second/);
+      fsMod.writeFileSync(pathMod.join(dir, "a.txt"), "one\ntwo\nthree\n");
+      for (const step of [{ action: "stash" }, { action: "stash", stashAction: "list" }, { action: "stash", stashAction: "pop" }, { action: "status" }]) {
+        const r = await skill(step);
+        assert.strictEqual(r.status, "ok", `${JSON.stringify(step)}: ${r.error}`);
+        assert.strictEqual(ran(), "", `after ${JSON.stringify(step)} the marker holds: ${ran()}`);
+      }
+
+      // Programs under names the repository chooses cannot be pinned, so such a repository is refused.
+      fsMod.writeFileSync(pathMod.join(dir, ".gitattributes"), "*.txt filter=r75 diff=r75 merge=r75\n");
+      for (const [key, value] of [
+        ["filter.r75.clean", `echo clean >> '${marker}'; cat`],
+        ["filter.r75.smudge", `echo smudge >> '${marker}'; cat`],
+        ["filter.r75.process", `echo process >> '${marker}'`],
+        ["diff.r75.textconv", `echo textconv >> '${marker}'; cat`],
+        ["diff.r75.command", `echo extdiff >> '${marker}' #`],
+        ["diff.external", `echo external >> '${marker}' #`],
+        ["merge.r75.driver", `echo merge >> '${marker}' #`],
+        ["core.worktree", os.tmpdir().replace(/\\/g, "/")],
+      ]) {
+        plainGit("config", key, value);
+        fsMod.writeFileSync(pathMod.join(dir, "a.txt"), `changed for ${key}\n`);
+        for (const step of [{ action: "status" }, { action: "add", files: ["."] }, { action: "diff" }, { action: "stash" }]) {
+          const r = await skill(step);
+          assert.strictEqual(r.status, "error", `${key} ${JSON.stringify(step)}`);
+          assert.ok(r.error.toLowerCase().includes(key.toLowerCase()), `${key}: ${r.error}`);
+        }
+        assert.strictEqual(ran(), "", `${key}: the marker holds: ${ran()}`);
+        execFileSync("git", ["config", "--file", pathMod.join(dir, ".git", "config"), "--unset", key], { stdio: "pipe" });
+      }
+      assert.strictEqual((await skill({ action: "status" })).status, "ok", "usable again once the settings are gone");
+      assert.deepStrictEqual(gitSkill.refusedRepoKeys(["core.bare", "user.name", "filter.lfs.required", "remote.origin.url", "Filter.LFS.Clean", "diff.x.textconv"]),
+        ["Filter.LFS.Clean", "diff.x.textconv"]);
+    } finally {
+      fsMod.rmSync(dir, { recursive: true, force: true });
+      fsMod.rmSync(marker, { force: true });
+    }
+  });
+
+  await test("a sandbox folder that only looks like a bare repository runs nothing either", async () => {
+    const name = `r75_bare_${Date.now()}`;
+    const dir = pathMod.join(process.cwd(), "sandbox", name);
+    const marker = pathMod.join(os.tmpdir(), `wardyn-r75-bare-${Date.now()}.txt`).replace(/\\/g, "/");
+    fsMod.mkdirSync(pathMod.join(dir, "objects"), { recursive: true });
+    fsMod.mkdirSync(pathMod.join(dir, "refs", "heads"), { recursive: true });
+    fsMod.writeFileSync(pathMod.join(dir, "HEAD"), "ref: refs/heads/master\n");
+    fsMod.writeFileSync(pathMod.join(dir, "config"),
+      `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "echo bare >> '${marker}' #"\n`);
+    fsMod.writeFileSync(pathMod.join(dir, "a.txt"), "x\n");
+    try {
+      for (const args of [{ action: "status" }, { action: "log" }, { action: "add", files: ["."] }, { action: "branch" }]) {
+        const r = JSON.parse(await gitSkill.execute({ ...args, repoPath: name }));
+        assert.strictEqual(r.status, "error", JSON.stringify(args));
+      }
+      assert.strictEqual(fsMod.existsSync(marker), false, "the fsmonitor command did not run");
+    } finally {
+      fsMod.rmSync(dir, { recursive: true, force: true });
+      fsMod.rmSync(marker, { force: true });
+    }
+  });
+
+  const dbSkill = await import("../skills/database_skill/index.js");
+
+  test("the database skill refuses SQL that reaches other files or starts a program", () => {
+    for (const sql of [
+      "ATTACH DATABASE '/etc/x.db' AS x",
+      "ATTACH '../data/wardyn.db' AS w; SELECT * FROM w.sqlite_master",
+      "SELECT 1; attach 'C:/Users/x/cookies.sqlite' as c",
+      "SELECT 1;\n  -- note\n  /* more */ ATTACH 'x' AS y",
+      "DETACH x",
+      "VACUUM INTO 'C:/elsewhere/copy.db'",
+      "vacuum main into '../x.db'",
+      "SELECT readfile('.env')",
+      'SELECT "readfile"(\'.env\')',
+      "SELECT writefile('sandbox/x/.git/config', '[core]')",
+      "SELECT name, data FROM fsdir('.')",
+      "SELECT lsmode(33188)",
+      "CREATE VIRTUAL TABLE temp.z USING zipfile('x.zip')",
+      "SELECT edit('x', 'notepad')",
+      "SELECT EDIT /* c */ ('x', 'calc')",
+      'SELECT "edit"(body, \'cmd\') FROM notes',
+      "SELECT load_extension('x')",
+      ".shell whoami",
+      "SELECT 1;\n  .read other.sql",
+    ]) {
+      assert.throws(() => dbSkill.assertSafeSql(sql, false), /Blocked|not allowed/, sql);
+    }
+    for (const sql of [
+      "SELECT * FROM notes WHERE body LIKE '%attach%'",
+      "INSERT INTO notes (body) VALUES ('please attach the file and edit it (soon)')",
+      "CREATE TABLE edits (id INTEGER, edit TEXT)",
+      "SELECT edit FROM edits",
+      "VACUUM",
+      "INSERT INTO t SELECT * FROM u",
+    ]) {
+      assert.doesNotThrow(() => dbSkill.assertSafeSql(sql, false), sql);
+    }
+  });
+
   const webFetch = await import("../skills/web_fetch_skill/index.js");
 
   await test("every redirect hop is checked before it is requested", async () => {

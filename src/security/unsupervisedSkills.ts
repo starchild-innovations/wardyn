@@ -10,8 +10,22 @@ export const UNSUPERVISED_SKILLS = ["exec_skill", "code_runner_skill", "email_sk
 
 const SETTING = "ALLOW_UNSUPERVISED_SKILLS";
 
+// Names already warned about, so a typo is logged once, not on every call.
+const warnedUnknown = new Set<string>();
+
+/** Names in the setting that are neither "all" nor one of the three skills. */
+export function unknownAllowedNames(value = process.env[SETTING] ?? ""): string[] {
+  return value.split(",").map(s => s.trim().toLowerCase()).filter(Boolean)
+    .filter(n => n !== "all" && !(UNSUPERVISED_SKILLS as readonly string[]).includes(n));
+}
+
 function allowed(): Set<string> {
   const raw = (process.env[SETTING] ?? "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+  for (const name of unknownAllowedNames()) {
+    if (warnedUnknown.has(name)) continue;
+    warnedUnknown.add(name);
+    console.warn(`[skills] ${SETTING} names "${name}", which is not one of ${UNSUPERVISED_SKILLS.join(", ")} (or "all"); it turns nothing on.`);
+  }
   return raw.includes("all") ? new Set(UNSUPERVISED_SKILLS) : new Set(raw);
 }
 

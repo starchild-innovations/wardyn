@@ -32,11 +32,26 @@ const MAX_SQL_LENGTH = 50000; // 50KB
 // Fix #2: Block ALL SQLite dot-commands — no dot-command should come from user SQL
 const DOT_COMMAND_RE = /^\s*\./m;
 
-// Blocked SQL patterns — prevent destructive system-level operations
-const BLOCKED_PATTERNS = [
-  /ATTACH\s+DATABASE/i,
-  /DETACH\s+DATABASE/i,
-  /LOAD_EXTENSION/i,
+// What may sit between two parts of a statement: spaces and SQL comments.
+const GAP = String.raw`(?:\s|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*`;
+// The start of a statement: the start of the input or after a ";".
+const STATEMENT_START = `(?:^|;)${GAP}`;
+
+// Blocked SQL — statements and sqlite3 shell functions that reach files
+// outside the database or start a program.
+const BLOCKED_PATTERNS: { re: RegExp; what: string }[] = [
+  // ATTACH opens (or creates) any database file on the disk; the word DATABASE is optional.
+  { re: new RegExp(`${STATEMENT_START}ATTACH\\b`, "i"), what: "ATTACH" },
+  { re: new RegExp(`${STATEMENT_START}DETACH\\b`, "i"), what: "DETACH" },
+  { re: /ATTACH\s+DATABASE/i, what: "ATTACH DATABASE" },
+  { re: /DETACH\s+DATABASE/i, what: "DETACH DATABASE" },
+  // VACUUM INTO writes a copy of the database to any path.
+  { re: new RegExp(`${STATEMENT_START}VACUUM\\b[^;]*\\bINTO\\b`, "i"), what: "VACUUM INTO" },
+  { re: /LOAD_EXTENSION/i, what: "LOAD_EXTENSION" },
+  // Functions the sqlite3 program adds: they read, write and list any file.
+  { re: /\b(readfile|writefile|fsdir|lsmode|zipfile)\b/i, what: "readfile, writefile, fsdir, lsmode and zipfile" },
+  // edit() hands a value to an editor program named in the call.
+  { re: new RegExp(`\\bedit\\b["'\`\\]]?${GAP}\\(`, "i"), what: "edit()" },
 ];
 
 // Fix #6: DDL/DML patterns blocked in safe mode
@@ -110,7 +125,7 @@ function dbPath(name: string): string {
   return resolved;
 }
 
-function assertSafeSql(sql: string, safeMode: boolean): void {
+export function assertSafeSql(sql: string, safeMode: boolean): void {
   if (sql.length > MAX_SQL_LENGTH) {
     throw new Error(`SQL too long (${(sql.length / 1024).toFixed(0)}KB, max ${MAX_SQL_LENGTH / 1024}KB)`);
   }
@@ -120,9 +135,9 @@ function assertSafeSql(sql: string, safeMode: boolean): void {
     throw new Error("SQLite dot-commands (e.g. .system, .output, .import) are not allowed in SQL input");
   }
 
-  for (const pattern of BLOCKED_PATTERNS) {
-    if (pattern.test(sql)) {
-      throw new Error(`Blocked: SQL contains restricted operation (${pattern.source})`);
+  for (const { re, what } of BLOCKED_PATTERNS) {
+    if (re.test(sql)) {
+      throw new Error(`Blocked: SQL contains restricted operation (${what})`);
     }
   }
 
