@@ -800,6 +800,28 @@ async function run() {
     }
   });
 
+  await test("a missing or short API_TOKEN stops startup with the message only, no stack trace", async () => {
+    const { spawnSync } = await import("child_process");
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-boot-"));
+    try {
+      const cli = path.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+      const gateway = path.join(process.cwd(), "src", "Gateway.ts");
+      for (const [token, said] of [["", /^\[startup\] Refusing to boot without API_TOKEN\./], ["too-short", /^\[startup\] API_TOKEN must be at least 24 characters/]] as const) {
+        const out = spawnSync(process.execPath, [cli, gateway], {
+          cwd: fresh,
+          encoding: "utf8",
+          env: { ...process.env, API_TOKEN: token, KEY_PASSPHRASE: "boot-test", COOKIE_SECRET: "boot-test", DATA_DIR: fresh, PORT: "3933" },
+          timeout: 60_000,
+        });
+        assert.strictEqual(out.status, 1, `exit status ${out.status}: ${out.stderr}`);
+        assert.match(out.stderr.trim(), said);
+        assert.doesNotMatch(out.stderr, /\n\s+at /, "no stack trace");
+      }
+    } finally {
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   // ─────── summary ───────
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {

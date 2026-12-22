@@ -61,7 +61,14 @@ import { hostGuard } from "./security/localGuard.js";
 import { jsonErrorHandler } from "./security/httpErrors.js";
 dotenv.config();
 
-assertProdAuthConfig();
+// A missing or short secret is a setup step, not a crash: print the message
+// on its own, without a stack trace, and stop.
+try {
+  assertProdAuthConfig();
+} catch (err) {
+  console.error((err as Error).message);
+  process.exit(1);
+}
 
 const APP_ROOT = process.env.APP_ROOT || process.cwd();
 const BOOT_START = Date.now();

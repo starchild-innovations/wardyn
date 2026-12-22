@@ -22,7 +22,7 @@ npm run start
 
 Set `API_TOKEN`, `KEY_PASSPHRASE` and `COOKIE_SECRET` in `.env` to long random values (`openssl rand -hex 32` prints one; on Windows, where `openssl` is usually missing, use `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Keep `KEY_PASSPHRASE` safe: it encrypts your stored API keys, so changing it later locks them.
 
-`npm ci` ends with a count of known vulnerabilities. They are in development-only packages: Electron and the tools that package the desktop app, plus the script runner used for tests. The packages the gateway runs on have none: `npm audit --omit=dev` reports 0.
+`npm ci` ends with a count of known vulnerabilities. They are in development-only packages: Electron and the tools that package the desktop app, plus the script runner used for tests. To see only the packages the gateway runs on, use `npm audit --omit=dev`; new advisories appear over time, so check it yourself rather than relying on this README.
 
 Open `http://127.0.0.1:3000/login` and sign in with the `API_TOKEN`.
 
@@ -46,6 +46,9 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `API_TOKEN` | **yes** | — | At least 24 characters; used for both header auth and login. Wardyn refuses to start without it. |
 | `KEY_PASSPHRASE` | **yes** | — | Decrypts the provider/key vault. |
 | `COOKIE_SECRET` | **yes** | — | Signs browser session cookies. |
+| `DATA_DIR` | no | the folder Wardyn is started from | Where the database, logs and other state go. See **Filesystem layout** below. |
+| `AGENT_MAX_ITERATIONS` | no | `150` | Most model-and-tool steps one request may take before Wardyn stops it. |
+| `DEFAULT_THINKING_LEVEL` | no | `medium` | Thinking level for new chats: `off`, `minimal`, `low`, `medium`, `high` or `xhigh`. Each chat can change it. |
 | `NODE_ENV` | no | `development` | Set to `production` to enable strict validation + HSTS. |
 | `PORT` | no | `3000` | Public listener port (`/health`, `/webhook/*`, `/ws`). |
 | `ALLOWED_HOSTS` | no | — | Extra host names Wardyn answers to. By default it answers only `localhost`, `127.0.0.1`, `[::1]` and `HOST`. Add your domain if your reverse proxy passes the original Host header, and add the tunnel's host name when testing webhooks through ngrok or cloudflared (they pass their own host name). |
