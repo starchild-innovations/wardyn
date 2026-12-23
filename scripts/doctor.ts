@@ -20,6 +20,7 @@ import { loadChannelConfig } from "../src/channels/channelConfig.js";
 import { loadSkills } from "../src/skills/loader.js";
 import { getProviderName, getModelConfig } from "../src/llm/router.js";
 import { getHeartbeatHealth } from "../src/orchestrator/heartbeat.js";
+import { assertProdAuthConfig } from "../src/security/auth.js";
 
 dotenv.config();
 
@@ -107,9 +108,15 @@ async function main() {
     return { level: "ok", detail: `${p} (model=${models[p] ?? "?"})` };
   });
 
-  await check("api token", () => {
-    if (process.env.API_TOKEN) return { level: "ok", detail: "API_TOKEN set" };
-    return { level: "warn", detail: "API_TOKEN not set — HTTP endpoints are unauthenticated" };
+  // The same check the gateway makes at startup, so doctor never says "ok"
+  // (or only warns) where the gateway would refuse to start.
+  await check("startup secrets", () => {
+    try {
+      assertProdAuthConfig();
+    } catch (e: any) {
+      return { level: "fail", detail: `${String(e.message).replace(/^\[startup\] /, "")} — the gateway will not start` };
+    }
+    return { level: "ok", detail: "API_TOKEN, KEY_PASSPHRASE and COOKIE_SECRET set" };
   });
 
   await check("channels", () => {

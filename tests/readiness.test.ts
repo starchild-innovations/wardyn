@@ -800,6 +800,38 @@ async function run() {
     }
   });
 
+  await test("npm run doctor fails the startup secrets check exactly where the gateway refuses to start", async () => {
+    const { spawnSync } = await import("child_process");
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-doctor-secrets-"));
+    try {
+      const cli = path.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+      const long = "x".repeat(32);
+      const cases: Array<[Record<string, string>, string, RegExp]> = [
+        [{ API_TOKEN: "", KEY_PASSPHRASE: "", COOKIE_SECRET: "" }, "fail", /without API_TOKEN, KEY_PASSPHRASE, COOKIE_SECRET.*will not start/],
+        [{ API_TOKEN: "short", KEY_PASSPHRASE: "p", COOKIE_SECRET: "c" }, "fail", /at least 24 characters.*will not start/],
+        [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: "" }, "fail", /without COOKIE_SECRET/],
+        [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: "c" }, "ok", /set$/],
+      ];
+      for (const [vars, level, said] of cases) {
+        const out = spawnSync(process.execPath, [cli, path.join("scripts", "doctor.ts"), "--json"], {
+          cwd: process.cwd(),
+          encoding: "utf8",
+          env: { ...process.env, ...vars, DATA_DIR: fresh },
+          timeout: 60_000,
+        });
+        const text = String(out.stdout);
+        const start = text.indexOf("[\n");
+        assert.ok(start >= 0, `no JSON in doctor output: ${text.slice(0, 400)} ${out.stderr}`);
+        const row = (JSON.parse(text.slice(start)) as any[]).find(r => r.name === "startup secrets");
+        assert.ok(row, "no startup secrets row");
+        assert.strictEqual(row.level, level, row.detail);
+        assert.match(row.detail, said);
+      }
+    } finally {
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   await test("a missing or short API_TOKEN stops startup with the message only, no stack trace", async () => {
     const { spawnSync } = await import("child_process");
     const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-boot-"));
