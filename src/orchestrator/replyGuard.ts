@@ -11,9 +11,16 @@
 export const EMPTY_REPLY_NOTICE =
   "The model returned an empty reply (it may have reached its output limit before writing an answer). Nothing was done. Please try again, or ask for a shorter answer.";
 
-/** The text to show and store for a final reply: never empty. */
-export function finalReplyText(text: string | null | undefined): string {
-  return typeof text === "string" && text.trim() ? text : EMPTY_REPLY_NOTICE;
+/** Names the tools a turn had already run, so the user checks before asking again. */
+export function alreadyRanText(ranTools: string[]): string {
+  return `Before that, this turn had already run: ${[...new Set(ranTools)].join(", ")}. Check what was done before you ask again, so that nothing is done twice.`;
+}
+
+/** The text to show and store for a final reply: never empty, and never "nothing was done" when tools ran. */
+export function finalReplyText(text: string | null | undefined, ranTools: string[] = []): string {
+  if (typeof text === "string" && text.trim()) return text;
+  if (ranTools.length === 0) return EMPTY_REPLY_NOTICE;
+  return `The model returned an empty reply (it may have reached its output limit before writing an answer). ${alreadyRanText(ranTools)}`;
 }
 
 /**

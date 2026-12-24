@@ -3,6 +3,7 @@ import path from "path";
 import os from "os";
 import crypto from "crypto";
 import { assertNotInDotGit } from "../../src/security/dotGitGuard.js";
+import { paths } from "../../src/paths.js";
 
 /* ────────────────────── parameters ────────────────────── */
 
@@ -53,7 +54,8 @@ export const parameters = {
 /* ────────────────────── constants ────────────────────── */
 
 const SANDBOX_DIR = path.join(process.cwd(), "sandbox");
-const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+// Where the server puts uploaded files (follows DATA_DIR).
+const UPLOADS_DIR = path.resolve(paths.uploads());
 const MEMORY_DIR  = path.join(process.cwd(), "memory");
 const OUTPUT_DIR  = path.join(process.cwd(), "output");
 const ALLOWED_DIRS = [SANDBOX_DIR, UPLOADS_DIR, MEMORY_DIR, OUTPUT_DIR];
@@ -92,7 +94,7 @@ async function safePath(filePath: string): Promise<string> {
     const firstSegment = filePath.split(/[/\\]/)[0];
     const matchedDir = ALLOWED_DIRS.find(d => path.basename(d) === firstSegment);
     if (matchedDir) {
-      resolved = path.resolve(process.cwd(), filePath);
+      resolved = path.resolve(path.dirname(matchedDir), filePath);
     } else {
       // Otherwise, try each allowed dir and use the first where the file exists
       resolved = path.resolve(SANDBOX_DIR, filePath); // default fallback
@@ -129,6 +131,18 @@ async function safePath(filePath: string): Promise<string> {
   }
 }
 
+/** The allowed folder that holds `full`. */
+const folderOf = (full: string): string | undefined =>
+  ALLOWED_DIRS.find(d => full === path.resolve(d) || full.startsWith(path.resolve(d) + path.sep));
+
+/** Deleting or renaming sandbox/, uploads/, memory/ or output/ itself would take everything in it at once. */
+function assertNotWholeFolder(full: string): void {
+  const root = ALLOWED_DIRS.find(d => path.relative(d, full) === "");
+  if (root) {
+    throw new Error(`The whole ${path.basename(root)} folder cannot be deleted, moved or replaced. Name the files or folders inside it.`);
+  }
+}
+
 /**
  * safePath for the actions that change something (write, append, mkdir,
  * delete, rename, copy). It also refuses any path inside a `.git` folder:
@@ -139,7 +153,7 @@ async function changeablePath(filePath: string): Promise<string> {
   if (typeof filePath === "string") assertNotInDotGit(filePath);
   const full = await safePath(filePath);
   // Checked again after links are resolved.
-  assertNotInDotGit(path.relative(process.cwd(), full));
+  assertNotInDotGit(path.relative(folderOf(full) ?? process.cwd(), full));
   return full;
 }
 
@@ -314,6 +328,7 @@ async function doAction(action: string, args: any): Promise<string> {
     /* ── delete ── */
     case "delete": {
       const full = await changeablePath(args.filePath);
+      assertNotWholeFolder(full);
       const stat = await fs.stat(full);
       if (stat.isDirectory()) {
         await fs.rm(full, { recursive: true });
@@ -328,6 +343,8 @@ async function doAction(action: string, args: any): Promise<string> {
       if (!args.destPath) throw new Error("destPath is required for rename");
       const srcFull = await changeablePath(args.filePath);
       const destFull = await changeablePath(args.destPath);
+      assertNotWholeFolder(srcFull);
+      assertNotWholeFolder(destFull);
       await fs.mkdir(path.dirname(destFull), { recursive: true });
       await fs.rename(srcFull, destFull);
       return ok("rename", { path: args.filePath, data: { dest: args.destPath } });

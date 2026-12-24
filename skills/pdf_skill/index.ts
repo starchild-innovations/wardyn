@@ -1,6 +1,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { execFile } from "child_process";
+import { paths } from "../../src/paths.js";
 
 export const parameters = {
   type: "object",
@@ -20,7 +21,8 @@ export const parameters = {
 /* ────────────────────── constants ────────────────────── */
 
 const SANDBOX_DIR = path.join(process.cwd(), "sandbox");
-const UPLOADS_DIR = path.join(process.cwd(), "uploads");
+// Where the server puts uploaded files (follows DATA_DIR).
+const UPLOADS_DIR = path.resolve(paths.uploads());
 const ALLOWED_DIRS = [SANDBOX_DIR, UPLOADS_DIR];
 const DEFAULT_MAX_CHARS = 10000;
 const ABSOLUTE_MAX_CHARS = 50000;

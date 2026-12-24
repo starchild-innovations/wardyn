@@ -12,7 +12,7 @@ Call name: "filesystem_skill"
 - **exists**: Check if path exists. Args: `{ action: "exists", filePath: "notes/todo.txt" }`. Returns `{ exists, type?, bytes? }`.
 - **stat**: Get file metadata. Args: `{ action: "stat", filePath: "notes/todo.txt" }`. Returns size, created, modified, permissions.
 - **mkdir**: Create directory (recursive). Args: `{ action: "mkdir", filePath: "notes/archive" }`.
-- **delete**: Delete file or directory. Args: `{ action: "delete", filePath: "notes/old.txt" }`.
+- **delete**: Delete file or directory. Args: `{ action: "delete", filePath: "notes/old.txt" }`. The top folders themselves (sandbox, uploads, memory, output) cannot be deleted or renamed.
 - **rename**: Move/rename. Args: `{ action: "rename", filePath: "old.txt", destPath: "new.txt" }`.
 - **copy**: Copy a file. Args: `{ action: "copy", filePath: "notes/todo.txt", destPath: "backup/todo.txt" }`. Max 5MB.
 

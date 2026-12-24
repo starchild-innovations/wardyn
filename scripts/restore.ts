@@ -10,7 +10,7 @@ import "dotenv/config"; // read .env as the server does, so DATA_DIR and PORT se
 import { promises as fs, existsSync, readdirSync, statSync } from "fs";
 import path from "path";
 import net from "net";
-import { statePaths } from "./statePaths.js";
+import { skillFilesRoot, statePaths } from "./statePaths.js";
 
 // The same folders the server uses: DATA_DIR when set, else the current folder.
 const STATE = statePaths();
@@ -83,6 +83,17 @@ async function main() {
     if (!existsSync(s)) continue;
     const n = await copyDir(s, targets[sub]);
     console.log(`  ${sub}: ${n} files`);
+  }
+
+  // The skills' own files go back to the folder Wardyn is started from. When
+  // that is now also the data folder, the memory restored above is kept.
+  const appFiles = path.join(src, "app-folder");
+  if (existsSync(appFiles)) {
+    const appRoot = skillFilesRoot();
+    let n = await copyDir(path.join(appFiles, "config"), path.join(appRoot ?? STATE.root, "config"));
+    if (appRoot) n += await copyDir(path.join(appFiles, "memory"), path.join(appRoot, "memory"));
+    else if (existsSync(path.join(appFiles, "memory"))) console.log(`  app-folder/memory was not restored, so it cannot replace the memory files above. It is in ${appFiles}.`);
+    console.log(`  app-folder: ${n} files`);
   }
 
   console.log("Restore complete.");

@@ -20,7 +20,7 @@ import { loadChannelConfig } from "../src/channels/channelConfig.js";
 import { loadSkills } from "../src/skills/loader.js";
 import { getProviderName, getModelConfig } from "../src/llm/router.js";
 import { getHeartbeatHealth } from "../src/orchestrator/heartbeat.js";
-import { assertProdAuthConfig } from "../src/security/auth.js";
+import { assertProdAuthConfig, weakCookieSecretWarning } from "../src/security/auth.js";
 
 dotenv.config();
 
@@ -116,6 +116,8 @@ async function main() {
     } catch (e: any) {
       return { level: "fail", detail: `${String(e.message).replace(/^\[startup\] /, "")} — the gateway will not start` };
     }
+    const weak = weakCookieSecretWarning();
+    if (weak) return { level: "warn", detail: weak };
     return { level: "ok", detail: "API_TOKEN, KEY_PASSPHRASE and COOKIE_SECRET set" };
   });
 

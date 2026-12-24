@@ -21,7 +21,7 @@ export function cutOffReply(text: string | null | undefined, toolNames: unknown[
  * example JSON cut off in transit. Nothing in it is acted on.
  */
 export function unreadableReplyError(providerLabel: string): Error {
-  return new Error(`${providerLabel} sent a reply Wardyn could not read (it may have been cut off on the way). Nothing was done. Please try again.`);
+  return new Error(`${providerLabel} sent a reply Wardyn could not read (it may have been cut off on the way). Nothing in that reply was run. Please try again.`);
 }
 
 /** Read a reply in OpenAI's chat-completions format (OpenAI and Ollama). */

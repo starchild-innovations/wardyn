@@ -8,6 +8,9 @@
  *   - config/  (encrypted vault, channel config, skill secrets, signing key)
  *   - memory/  (markdown memories, SOUL.md, STRATEGIST.md)
  *   - skills/  (user-built skills and manifests)
+ *   - app-folder/ (only when DATA_DIR is another folder: the reminders, cron
+ *     jobs, watchlists, portfolio and memory notes the skills keep in the
+ *     folder Wardyn is started from)
  *   - logs/    (agent loop logs — optional, skipped if large)
  *
  * Usage:
@@ -20,7 +23,7 @@ import { promises as fs, createReadStream, existsSync, statSync, readdirSync } f
 import path from "path";
 import { createHash } from "crypto";
 import Database from "better-sqlite3";
-import { statePaths } from "./statePaths.js";
+import { SKILL_CONFIG_FILES, skillFilesRoot, statePaths } from "./statePaths.js";
 
 // The same folders the server uses: DATA_DIR when set, else the current folder.
 const STATE = statePaths();
@@ -178,6 +181,22 @@ async function main() {
   // Memory
   const mem = await copyDir(STATE.memory, path.join(outDir, "memory"));
   report.memory = `${mem.files} files, ${fmtBytes(mem.bytes)}`;
+
+  // What the skills keep in the folder Wardyn is started from, when that is
+  // not DATA_DIR. Without it the backup would leave out reminders and cron jobs.
+  const appRoot = skillFilesRoot();
+  if (appRoot) {
+    const found = SKILL_CONFIG_FILES.filter(f => existsSync(path.join(appRoot, "config", f)));
+    const to = path.join(outDir, "app-folder");
+    let bytes = 0;
+    if (found.length > 0) await fs.mkdir(path.join(to, "config"), { recursive: true });
+    for (const f of found) {
+      await fs.copyFile(path.join(appRoot, "config", f), path.join(to, "config", f));
+      bytes += statSync(path.join(to, "config", f)).size;
+    }
+    const notes = await copyDir(path.join(appRoot, "memory"), path.join(to, "memory"));
+    report["app-folder"] = `${found.length + notes.files} files, ${fmtBytes(bytes + notes.bytes)} (skill files from ${appRoot})`;
+  }
 
   // User skills — skip the bulk node_modules-style trees inside each skill
   const skills = await copyDir(STATE.skills, path.join(outDir, "skills"),

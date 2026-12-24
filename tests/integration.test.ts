@@ -594,6 +594,28 @@ async function run() {
       assert.strictEqual(await count(), before);
     });
 
+    await test("a cron job with a day of the month and a weekday runs on either; weekday 7 is Sunday", async () => {
+      const next = async (schedule: string) => {
+        const r = JSON.parse(await cron.execute({ action: "create", name: "days", schedule, timezone: "UTC", message: "x" }));
+        if (r.status !== "ok") return r.error;
+        await cron.execute({ action: "delete", id: r.job.id });
+        return new Date(r.job.nextRun);
+      };
+      const soon = 7 * 24 * 60 * MIN + MIN;
+      // Every weekday is one of these two, so the date the test runs on does not matter.
+      for (const [schedule, dow] of [["0 9 1 * 1", 1], ["0 9 1 * 7", 0], ["0 9 1 * 0", 0]] as const) {
+        const d = await next(schedule) as Date;
+        assert.ok(d.getUTCDay() === dow || d.getUTCDate() === 1, `${schedule}: ${d}`);
+        assert.ok(d.getTime() - Date.now() <= soon, `${schedule} waits for a day that is both: ${d.toISOString()}`);
+      }
+      assert.strictEqual((await next("0 9 * * 7") as Date).getUTCDay(), 0);
+      assert.strictEqual((await next("0 9 * * 1") as Date).getUTCDay(), 1, "a weekday alone is still only that weekday");
+      assert.strictEqual((await next("0 9 1 * *") as Date).getUTCDate(), 1, "a date alone is still only that date");
+      assert.strictEqual((await next("0 9 1 * */1") as Date).getUTCDate(), 1, "a starred weekday does not count as given");
+      assert.ok([5, 6, 0].includes((await next("0 9 * * 5-7") as Date).getUTCDay()));
+      assert.match(String(await next("0 9 * * 8")), /out of bounds/);
+    });
+
     await test("a cron job for a skill that is not installed is refused; a new skill is known at once", async () => {
       const dir = path.join(tmp, "dist", "skills");
       fsMod.mkdirSync(path.join(dir, "real_skill"), { recursive: true });

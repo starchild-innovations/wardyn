@@ -9,7 +9,8 @@ import { auditLogger } from "../security/auditLog.js";
 import { checkLoop } from "../security/loopGuard.js";
 import { checkLLMQuota, checkSkillQuota } from "../security/quotaTracker.js";
 import { paths } from "../paths.js";
-import { cutOffReplyText, finalReplyText, replayableTurns } from "./replyGuard.js";
+import { alreadyRanText, cutOffReplyText, finalReplyText, replayableTurns } from "./replyGuard.js";
+import { inSessionTurn } from "./sessionQueue.js";
 import {
   Session, SessionMessage, ThinkingLevel, THINKING_LEVELS,
   getOrCreateSession, appendToSession, compactIfNeeded, saveSession
@@ -46,13 +47,14 @@ function loadContext(strategistActive: boolean) {
 export const MAX_LOOP_REFUSALS = 3;
 
 /** Why a tool call was refused before it ran. */
-export type RefusalKind = "loop" | "off" | "missing" | "quota";
+export type RefusalKind = "loop" | "off" | "missing" | "quota" | "badargs";
 
 /** What the user is told when a turn ends because the model kept repeating a refused call. */
 export function loopStopText(toolName: string, kind: RefusalKind = "loop"): string {
   const spared = "this turn ended here instead of using up your model calls";
   if (kind === "off") return `Stopped: the model kept asking for ${toolName}, and ${skillOffMessage(toolName)}. So ${spared}.`;
   if (kind === "quota") return `Stopped: the model kept asking for ${toolName}, which has used up its hourly limit. So ${spared}. Try again later.`;
+  if (kind === "badargs") return `Stopped: the model kept asking for ${toolName} with arguments Wardyn could not read. So ${spared}. Try asking in a different way.`;
   if (kind === "missing") return `Stopped: the model kept asking for ${toolName}, and Wardyn has no tool by that name. So ${spared}. Try asking in a different way.`;
   return `Stopped: the model kept asking for ${toolName} again after Wardyn's loop guard refused it, so ${spared}. Try asking in a different way.`;
 }
@@ -115,7 +117,23 @@ function checkpointAbort(signal: AbortSignal): void {
   }
 }
 
+/** Run one turn. Turns in the same session run one after the other. */
 export async function runAgentLoop(
+  msg: Message,
+  installed: SkillMeta[],
+  providerKey: string,
+  onStreamOrOpts?: OnStream | AgentLoopOptions
+) {
+  const opts = typeof onStreamOrOpts === "object" ? onStreamOrOpts : undefined;
+  return inSessionTurn(
+    opts?.sessionId ?? "default",
+    () => runTurn(msg, installed, providerKey, onStreamOrOpts),
+    // A scheduled job slower than its own interval must not pile up runs.
+    { signal: combineSignals(opts?.signal), ...(msg.channel === "heartbeat" ? { maxWaiting: 1 } : {}) },
+  );
+}
+
+async function runTurn(
   msg: Message,
   installed: SkillMeta[],
   providerKey: string,
@@ -194,9 +212,12 @@ export async function runAgentLoop(
   appendToSession(session, { role: "user", content: sessionText, ts: Date.now() });
 
   let toolResults: ToolResult[] = [];
+  // Tools that were really started this turn (refused calls are not in it).
+  const ranTools: string[] = [];
   let iterations = 0;
   // Refusals in a row in this turn: by the loop guard, by the skill's hourly
-  // limit, or because the tool is off or does not exist. A model that keeps repeating a refused call would
+  // limit, because the arguments were not readable JSON, or because the tool
+  // is off or does not exist. A model that keeps repeating a refused call would
   // otherwise spend a model call per refusal until the iteration limit or the
   // hourly quota stops it.
   let loopRefusals = 0;
@@ -231,7 +252,7 @@ export async function runAgentLoop(
       // and the session never stores an empty assistant turn.
       const finalText = llmResponse.truncated
         ? cutOffReplyText(llmResponse.text, llmResponse.cutToolCalls)
-        : finalReplyText(llmResponse.text);
+        : finalReplyText(llmResponse.text, ranTools);
       log(msg.id, { final: finalText, toolResults });
 
       // Save assistant reply to session
@@ -249,6 +270,7 @@ export async function runAgentLoop(
     });
 
     // Execute each tool call and append tool results as proper messages
+    let badArgsCounted = false;
     for (const tc of llmResponse.tool_calls) {
       checkpointAbort(signal);
       let parsed: ToolCall;
@@ -263,6 +285,13 @@ export async function runAgentLoop(
         toolResults.push({ name: tc.function.name, output: "", error: errMsg });
         onStream?.({ type: "tool_result", name: tc.function.name, output: "", error: errMsg });
         messages.push({ role: "tool", tool_call_id: tc.id, content: `Error: ${errMsg}` });
+        // Counted once per reply, so the model still gets to correct several bad calls sent together.
+        if (!badArgsCounted) {
+          badArgsCounted = true;
+          loopRefusals++;
+          lastLoopRefusal = tc.function.name;
+          lastRefusalKind = "badargs";
+        }
         continue;
       }
 
@@ -308,6 +337,7 @@ export async function runAgentLoop(
               validateArgs(parsed.args, msg.channel, sid);
               // Inject caller context so skills can detect autonomous execution
               const argsWithContext = { ...parsed.args, _caller: msg.channel, _channel: msg.channel, _sessionId: sid };
+              ranTools.push(parsed.name);
               output = await skill.execute(argsWithContext, msg);
             } catch (err: any) {
               error = err.message;
@@ -372,6 +402,9 @@ export async function runAgentLoop(
     log(msg.id, { error: err?.message ?? String(err), aborted, toolResults });
     appendToSession(session, { role: "assistant", content: partialNote, ts: Date.now() });
     saveSession(session);
+    if (!aborted && ranTools.length > 0 && err instanceof Error) {
+      err.message += `\n${alreadyRanText(ranTools)}`;
+    }
     throw err;
   }
 }

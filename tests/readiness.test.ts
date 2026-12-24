@@ -810,7 +810,9 @@ async function run() {
         [{ API_TOKEN: "", KEY_PASSPHRASE: "", COOKIE_SECRET: "" }, "fail", /without API_TOKEN, KEY_PASSPHRASE, COOKIE_SECRET.*will not start/],
         [{ API_TOKEN: "short", KEY_PASSPHRASE: "p", COOKIE_SECRET: "c" }, "fail", /at least 24 characters.*will not start/],
         [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: "" }, "fail", /without COOKIE_SECRET/],
-        [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: "c" }, "ok", /set$/],
+        // The gateway starts with a short COOKIE_SECRET, so this is a warning, not a failure.
+        [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: "c" }, "warn", /COOKIE_SECRET is shorter than 24 characters/],
+        [{ API_TOKEN: long, KEY_PASSPHRASE: "p", COOKIE_SECRET: long }, "ok", /set$/],
       ];
       for (const [vars, level, said] of cases) {
         const out = spawnSync(process.execPath, [cli, path.join("scripts", "doctor.ts"), "--json"], {
@@ -851,6 +853,237 @@ async function run() {
       }
     } finally {
       try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  // ─────── round 79 ───────
+  section("round 79: surface split, turns, empty replies, Telegram, backup");
+
+  await test("with ADMIN_PORT, no spelling of an admin path that Express accepts answers on the public port", async () => {
+    const http = await import("http");
+    const express = (await import("express")).default;
+    const { surfaceSplit } = await import("../src/security/surfaceSplit.js");
+    const app = express();
+    const servers = [http.createServer(app), http.createServer(app)];
+    for (const s of servers) await new Promise<void>(ok => s.listen(0, "127.0.0.1", () => ok()));
+    const [pub, admin] = servers.map(s => (s.address() as any).port as number);
+    app.use(surfaceSplit(admin));
+    const hit = (_q: any, r: any) => r.json({ hit: true });
+    for (const p of ["/api/setup/status", "/login", "/chat", "/canvas"]) app.all(p, hit);
+    for (const p of ["/ui", "/output", "/uploads"]) app.use(p, hit);
+    app.post("/webhook/telegram", hit);
+    app.get("/health", hit);
+    const ask = (port: number, p: string, method = "GET") => new Promise<boolean>((ok, no) => {
+      http.request({ host: "127.0.0.1", port, path: p, method }, r => {
+        let b = ""; r.on("data", d => b += d); r.on("end", () => ok(r.statusCode === 200 && b.includes("hit")));
+      }).on("error", no).end();
+    });
+    try {
+      for (const base of ["/api/setup/status", "/login", "/chat", "/canvas", "/ui/hub.html", "/output/a.png", "/uploads/a.txt"]) {
+        assert.strictEqual(await ask(admin, base), true, `admin ${base}`);
+        const pct = "/%" + base.charCodeAt(1).toString(16) + base.slice(2);
+        for (const p of [base, base.toUpperCase(), base[0] + base[1].toUpperCase() + base.slice(2), base + "/", base.toUpperCase() + "/?x=1",
+          base + "?x=1", pct, "/" + base, base.replace("/", "//"), base + "//", `http://127.0.0.1:${pub}${base.toUpperCase()}`, "/x/.." + base]) {
+          assert.strictEqual(await ask(pub, p), false, `public ${p}`);
+        }
+      }
+      for (const p of ["/webhook/telegram", "/WEBHOOK/telegram", "/Webhook/Telegram/"]) {
+        assert.strictEqual(await ask(pub, p, "POST"), true, `public ${p}`);
+        assert.strictEqual(await ask(admin, p, "POST"), false, `admin ${p}`);
+      }
+      assert.strictEqual(await ask(pub, "/health"), true);
+      assert.match(readFileSync(path.join(process.cwd(), "src", "Gateway.ts"), "utf8"), /if \(ADMIN_PORT\) app\.use\(surfaceSplit\(ADMIN_PORT\)\);[\s\S]*app\.get\("\/login"/, "in front of every route");
+    } finally {
+      for (const s of servers) { s.closeAllConnections(); s.close(); }
+    }
+  });
+
+  // A stand-in for Ollama's HTTP API that answers each call with next(callNumber, messages).
+  const withModel = async (next: (n: number, messages: any[]) => any, fn: () => Promise<void>) => {
+    const axios = (await import("axios")).default;
+    const { paths } = await import("../src/paths.js");
+    const { setProviderName } = await import("../src/llm/router.js");
+    const saved = axios.defaults.adapter;
+    const order = process.env.LLM_FALLBACK_ORDER;
+    let n = 0;
+    axios.defaults.adapter = async (config: any) => {
+      const message = await next(++n, JSON.parse(config.data).messages);
+      return { data: message === "garbled" ? "{oops" : { choices: [{ message: { role: "assistant", content: null, ...message } }] }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try { setProviderName("ollama"); await fn(); }
+    finally { axios.defaults.adapter = saved; rmSync(paths.config("provider.json"), { force: true }); if (order !== undefined) process.env.LLM_FALLBACK_ORDER = order; }
+  };
+  const ask79 = (text: string, userId = "r79") => ({ id: `r79-${Math.random()}`, channel: "websocket", userId, text, ts: Date.now() }) as any;
+  const toolCall = (name: string, args: string) => ({ id: `c${Math.random()}`, type: "function", function: { name, arguments: args } });
+  const { runAgentLoop: loop79, loopStopText: stop79 } = await import("../src/orchestrator/agentLoop.js");
+
+  await test("after a tool ran, an empty or unreadable reply names it and never says nothing was done", async () => {
+    let ran = 0;
+    const tools: any[] = [{ name: "filesystem_skill", description: "files", path: "", execute: async () => { ran++; return "ok"; } }];
+    let second: any = { content: "" };
+    await withModel(n => (n % 2 ? { tool_calls: [toolCall("filesystem_skill", `{"n":${n}}`)] } : second), async () => {
+      const r = await loop79(ask79("write it"), tools, "ollama-local", { sessionId: "r79-empty" });
+      assert.strictEqual(ran, 1);
+      assert.match(r.final, /empty reply.*this turn had already run: filesystem_skill\. Check what was done/);
+      assert.doesNotMatch(r.final, /nothing was done/i);
+      second = "garbled";
+      const quiet = console.error; console.error = () => {};
+      try {
+        await assert.rejects(loop79(ask79("again"), tools, "ollama-local", { sessionId: "r79-empty" }), (e: any) => {
+          assert.match(e.message, /this turn had already run: filesystem_skill/);
+          assert.doesNotMatch(e.message, /nothing was done/i);
+          return true;
+        });
+      } finally { console.error = quiet; }
+    });
+  });
+
+  await test("a model that keeps sending unreadable tool arguments stops after three replies; one slip is still corrected", async () => {
+    let calls = 0, ran = 0;
+    const tools: any[] = [{ name: "web_fetch_skill", description: "web", path: "", execute: async () => { ran++; return "ok"; } }];
+    const bad = () => toolCall("web_fetch_skill", '{"url": oops');
+    await withModel(n => { calls = n; return { tool_calls: [bad(), bad(), bad()] }; }, async () => {
+      const r = await loop79(ask79("fetch", "r79-bad"), tools, "ollama-local", { sessionId: "r79-bad" });
+      assert.strictEqual(calls, 3);
+      assert.strictEqual(r.final, stop79("web_fetch_skill", "badargs"));
+    });
+    await withModel(n => n === 1 ? { tool_calls: [bad(), bad(), bad()] } : n === 2 ? { tool_calls: [toolCall("web_fetch_skill", "{}")] } : { content: "done" }, async () => {
+      assert.strictEqual((await loop79(ask79("fetch", "r79-bad"), tools, "ollama-local", { sessionId: "r79-bad2" })).final, "done");
+      assert.strictEqual(ran, 1);
+    });
+  });
+
+  await test("two messages at once in one session are answered one after the other and both replies are kept", async () => {
+    const { loadSession } = await import("../src/orchestrator/sessionStore.js");
+    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+    await withModel(async (_n, messages) => { await sleep(40); return { content: `re: ${messages.at(-1).content}` }; }, async () => {
+      await Promise.all(["one", "two", "three"].map(t => loop79(ask79(t), [], "ollama-local", { sessionId: "r79-both" })));
+      assert.deepStrictEqual(loadSession("r79-both")!.messages.map(m => m.content), ["one", "re: one", "two", "re: two", "three", "re: three"]);
+    });
+  });
+
+  await test("the session queue: other sessions, errors, nested turns, cancel and a hung turn never block it", async () => {
+    const { inSessionTurn } = await import("../src/orchestrator/sessionQueue.js");
+    const never = new Promise<never>(() => {});
+    void inSessionTurn("hung", () => never);
+    assert.strictEqual(await inSessionTurn("other", async () => 1), 1, "another session does not wait");
+    // The client leaves while waiting: that turn ends at once and never runs.
+    const ctl = new AbortController();
+    let ranAnyway = false;
+    const left = inSessionTurn("hung", async () => { ranAnyway = true; }, { signal: ctl.signal });
+    ctl.abort(new Error("websocket closed"));
+    await assert.rejects(left, (e: any) => e.name === "AgentAbortError" && /websocket closed/.test(e.message));
+    assert.strictEqual(ranAnyway, false);
+    // A turn that hangs holds the next one up for a limited time only.
+    const quiet = console.warn; console.warn = () => {};
+    try { assert.strictEqual(await inSessionTurn("hung", async () => 2, { maxWaitMs: 30 }), 2); } finally { console.warn = quiet; }
+    // A failed turn lets the next one run.
+    const fails = inSessionTurn("err", async () => { throw new Error("boom"); });
+    const next = inSessionTurn("err", async () => 3);
+    await assert.rejects(fails, /boom/);
+    assert.strictEqual(await next, 3);
+    // A turn started from inside a turn of the same session runs at once, also through another session.
+    assert.strictEqual(await inSessionTurn("a", () => inSessionTurn("b", () => inSessionTurn("a", async () => 4))), 4);
+    // Left behind by a finished turn, work must queue like anyone else.
+    let later!: Promise<string>;
+    const seen: string[] = [];
+    await inSessionTurn("late", async () => { later = new Promise<void>(r => setTimeout(r, 20)).then(() => inSessionTurn("late", async () => { seen.push("later"); return "x"; })); });
+    const slow = inSessionTurn("late", async () => { await new Promise(r => setTimeout(r, 60)); seen.push("slow"); });
+    await Promise.all([slow, later]);
+    assert.deepStrictEqual(seen, ["slow", "later"]);
+    // A scheduled job: one run may wait, the next is skipped instead of piling up.
+    let open!: () => void;
+    const first = inSessionTurn("job", () => new Promise<void>(r => { open = r; }), { maxWaiting: 1 });
+    const second = inSessionTurn("job", async () => 5, { maxWaiting: 1 });
+    await assert.rejects(inSessionTurn("job", async () => 6, { maxWaiting: 1 }), /Skipped: earlier runs/);
+    open();
+    await first;
+    assert.strictEqual(await second, 5);
+  });
+
+  await test("a long Telegram reply is split, broken Markdown goes out as plain text, and a failure is logged without the token", async () => {
+    const axios = (await import("axios")).default;
+    const tg = await import("../src/channels/telegram.js");
+    const { clearChannelConfigCache } = await import("../src/channels/channelConfig.js");
+    const saved = axios.defaults.adapter;
+    const savedToken = process.env.TELEGRAM_BOT_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = "123:dummy-token";
+    clearChannelConfigCache();
+    const sent: any[] = [];
+    let status = 200;
+    const refuse = (config: any, code: number, description: string) =>
+      Object.assign(new Error(`Request failed with status code ${code}`), { config, response: { status: code, data: { ok: false, description } } });
+    axios.defaults.adapter = async (config: any) => {
+      const body = JSON.parse(config.data);
+      if (status !== 200) throw refuse(config, status, "Unauthorized for 123:dummy-token");
+      if (body.text.length > 4096) throw refuse(config, 400, "Bad Request: message is too long");
+      if (body.parse_mode && (body.text.match(/_/g) ?? []).length % 2) throw refuse(config, 400, "Bad Request: can't parse entities");
+      sent.push(body);
+      return { data: { ok: true }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try {
+      await tg.sendTelegramReply(1, "*bold* words");
+      assert.deepStrictEqual(sent, [{ chat_id: 1, text: "*bold* words", parse_mode: "Markdown" }]);
+      sent.length = 0;
+      await tg.sendTelegramReply(1, "see my_file");
+      assert.deepStrictEqual(sent, [{ chat_id: 1, text: "see my_file" }]);
+      sent.length = 0;
+      const long = Array.from({ length: 1500 }, (_, i) => `word${i}`).join(" ");
+      await tg.sendTelegramReply(1, long);
+      assert.ok(sent.length >= 3);
+      assert.strictEqual(sent.map(s => s.text).join(" "), long, "nothing is lost");
+      const emoji = "😀".repeat(3000);
+      const parts = tg.splitForTelegram("a" + emoji);
+      assert.ok(parts.every(p => p.length <= 4096 && !/[\uD800-\uDBFF]$/.test(p)));
+      assert.strictEqual(parts.join(""), "a" + emoji);
+      status = 401;
+      const err = await tg.sendTelegramReply(1, "hi").then(() => null, (e: any) => e);
+      assert.ok(err, "a refusal that is not about the text is passed on");
+      const lines: string[] = [];
+      const quiet = console.error; console.error = (...a: any[]) => { lines.push(a.join(" ")); };
+      try { tg.logTelegramFailure(err); } finally { console.error = quiet; }
+      assert.deepStrictEqual(lines, ["[telegram] a reply could not be sent: Unauthorized for <token>"]);
+    } finally {
+      axios.defaults.adapter = saved;
+      if (savedToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN; else process.env.TELEGRAM_BOT_TOKEN = savedToken;
+      clearChannelConfigCache();
+    }
+  });
+
+  await test("with DATA_DIR elsewhere, backup and restore include the reminders, cron jobs and notes the skills keep", async () => {
+    const { spawnSync } = await import("child_process");
+    const { readdirSync } = await import("fs");
+    const repo = process.cwd();
+    const app = mkdtempSync(path.join(os.tmpdir(), "wardyn-app-"));
+    const data = path.join(app, "state");
+    const put = (f: string, text: string) => { mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
+    put(path.join(app, "config", "reminders.json"), "R");
+    put(path.join(app, "config", "cron_jobs.json"), "C");
+    put(path.join(app, "config", "other.json"), "not a skill file");
+    put(path.join(app, "memory", "note.md"), "N");
+    put(path.join(data, "memory", "MEMORY.md"), "M");
+    put(path.join(app, "skills", "x", "SKILL.md"), "S");
+    const run = (script: string, args: string[], dir: string) => spawnSync(process.execPath,
+      [path.join(repo, "node_modules", "tsx", "dist", "cli.mjs"), path.join(repo, "scripts", script), ...args],
+      { cwd: app, encoding: "utf8", env: { ...process.env, DATA_DIR: dir, PORT: "1" }, timeout: 60_000 });
+    try {
+      const out = run("backup.ts", ["--dest", path.join(app, "b")], data);
+      assert.strictEqual(out.status, 0, out.stderr + out.stdout);
+      assert.match(out.stdout, /app-folder\s+3 files/);
+      const made = path.join(app, "b", readdirSync(path.join(app, "b"))[0]);
+      assert.deepStrictEqual(readdirSync(path.join(made, "app-folder", "config")).sort(), ["cron_jobs.json", "reminders.json"]);
+      rmSync(path.join(app, "config"), { recursive: true }); rmSync(path.join(app, "memory"), { recursive: true }); rmSync(data, { recursive: true });
+      const back = run("restore.ts", ["--from", made], data);
+      assert.strictEqual(back.status, 0, back.stderr + back.stdout);
+      assert.strictEqual(readFileSync(path.join(app, "config", "reminders.json"), "utf8"), "R");
+      assert.strictEqual(readFileSync(path.join(app, "memory", "note.md"), "utf8"), "N");
+      assert.strictEqual(readFileSync(path.join(data, "memory", "MEMORY.md"), "utf8"), "M");
+      // One folder for both: nothing extra, as before.
+      const same = run("backup.ts", ["--dest", path.join(app, "b2")], app);
+      assert.strictEqual(same.status, 0, same.stderr);
+      assert.doesNotMatch(same.stdout, /app-folder/);
+    } finally {
+      rmSync(app, { recursive: true, force: true });
     }
   });
 

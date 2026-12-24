@@ -113,6 +113,16 @@ export function assertProdAuthConfig(): void {
   }
 }
 
+/**
+ * A short COOKIE_SECRET still works (refusing it would stop installs that run
+ * today), but session cookies are only as hard to forge as it is to guess.
+ */
+export function weakCookieSecretWarning(): string | null {
+  const secret = process.env.COOKIE_SECRET ?? "";
+  if (!secret || secret.length >= 24) return null;
+  return "COOKIE_SECRET is shorter than 24 characters, so sign-in cookies could be forged by guessing it. Set a long random value (see README, Quickstart) and restart; you will need to sign in again.";
+}
+
 export function isAuthenticated(req: Request): boolean {
   const cfg = getAuthConfig();
   if (!cfg.apiToken) {

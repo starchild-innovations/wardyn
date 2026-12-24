@@ -459,10 +459,12 @@ async function run() {
     info: {
       getAllMids: async () => ({ BTC: "100000" }),
       getUserOpenOrders: async () => [{ coin: "BTC-PERP", oid: 5 }, { coin: "ETH-PERP", oid: 6 }],
+      perpetuals: { getMeta: async () => ({ universe: [{ name: "BTC-PERP", szDecimals: 5 }, { name: "DOGE-PERP", szDecimals: 0 }] }) },
+      spot: { getSpotMeta: async () => ({ tokens: [{ name: "HYPE-SPOT", szDecimals: 2 }] }) },
     },
     exchange: {
-      placeOrder: async (o: any) => { sent.push({ kind: "order", ...o }); return reply; },
-      cancelOrder: async (o: any) => { sent.push({ kind: "cancel", ...o }); return typeof reply === "function" ? reply(o) : reply; },
+      placeOrder: async (o: any) => { sent.push({ kind: "order", ...o }); if (reply instanceof Error) throw reply; return reply; },
+      cancelOrder: async (o: any) => { sent.push({ kind: "cancel", ...o }); if (reply instanceof Error) throw reply; return typeof reply === "function" ? reply(o) : reply; },
     },
   }, "0xstub");
   const place = async (args: any, r: any = resting) => {
@@ -496,6 +498,48 @@ async function run() {
     const ok = await place({ side: "sell", trigger_price: 60000, tp_sl: "sl" });
     assert.strictEqual(ok.sent[0].order_type.trigger.tpsl, "sl");
     assert.strictEqual(ok.sent[0].reduce_only, true);
+  });
+
+  await test("a stop or take-profit without a price takes its limit from the trigger, not from today's price", async () => {
+    // Today's price is 100000 throughout.
+    for (const [side, tp_sl, trigger_price, limit] of [
+      ["sell", "sl", 90000, 81000], ["buy", "sl", 110000, 121000],
+      ["sell", "tp", 120000, 108000], ["buy", "tp", 80000, 88000],
+    ] as const) {
+      for (const order_type of [undefined, "market"]) {
+        const o = (await place({ side, tp_sl, trigger_price, order_type, price: undefined })).sent[0];
+        assert.deepStrictEqual([o.limit_px, o.order_type.trigger, o.is_buy, o.reduce_only],
+          [limit, { isMarket: true, triggerPx: String(trigger_price), tpsl: tp_sl }, side === "buy", true], `${side} ${tp_sl}`);
+      }
+    }
+    // A price that was given stays as given.
+    assert.strictEqual((await place({ side: "sell", tp_sl: "sl", trigger_price: 90000, price: 89000 })).sent[0].limit_px, 89000);
+    // 5 significant figures, and no more decimals than the coin allows.
+    assert.strictEqual((await place({ symbol: "DOGE", side: "sell", tp_sl: "sl", trigger_price: 0.12345, price: undefined })).sent[0].limit_px, 0.11111);
+    assert.strictEqual((await place({ symbol: "HYPE", market_type: "spot", side: "buy", tp_sl: "sl", trigger_price: 25.123, price: undefined })).sent[0].limit_px, 27.635);
+    assert.strictEqual(hl.triggerLimitPrice(1234.5, false, 5, false), 1111);
+    assert.strictEqual(hl.triggerLimitPrice(123456, true, 5, false), 135802);
+    assert.throws(() => hl.triggerLimitPrice(0.000001, false, 0, false), /Nothing was sent/);
+    const unknown = await place({ symbol: "NOPE", side: "sell", tp_sl: "sl", trigger_price: 5, price: undefined });
+    assert.match(unknown.out.threw, /price rules for NOPE.*Nothing was sent/);
+    assert.strictEqual(unknown.sent.length, 0);
+  });
+
+  await test("an order or cancel whose connection fails says it is not known whether it went through", async () => {
+    const lost: any = Object.assign(new Error("No response received from the server"), { code: "NETWORK_ERROR" });
+    for (const err of [lost, new Error("timeout of 10000ms exceeded"), new Error("read ECONNRESET"), Object.assign(new Error("Bad gateway"), { code: 502 })]) {
+      const r = await place({ side: "buy" }, err);
+      assert.strictEqual(r.out.ok, false, err.message);
+      assert.match(r.out.error, /not known whether this went through\. Check open_orders and positions before trying again/, err.message);
+    }
+    reply = lost;
+    const cancel = JSON.parse(await hl.execute({ action: "cancel_order", symbol: "BTC", order_id: 1 }));
+    assert.match(cancel.error, /not known whether this went through/);
+    const all = JSON.parse(await hl.execute({ action: "cancel_all" }));
+    assert.strictEqual(all.cancelled, 0);
+    assert.match(all.errors[0], /not known whether this went through/);
+    // An error from before anything was sent is still a plain error.
+    assert.strictEqual((await place({ side: "buy" }, new Error("floatToWire causes rounding"))).out.threw, "floatToWire causes rounding");
   });
 
   await test("a limit order with no usable price sends nothing", async () => {
@@ -688,6 +732,47 @@ async function run() {
       assert.strictEqual((await call({ action: "write", filePath: `${name}/.github/x.yml`, data: "a: 1\n" })).status, "ok");
     } finally {
       fsMod.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test("the filesystem skill cannot delete, move or replace a whole top folder, and still deletes inside one", async () => {
+    // In a copy of its own, started from a scratch folder: without the check this deletes real folders.
+    const { spawnSync } = await import("child_process");
+    const osMod = await import("os");
+    const home = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "wardyn-fsroot-"));
+    const data = pathMod.join(home, "data");
+    for (const d of ["sandbox", "memory", "output", "data/uploads"]) {
+      fsMod.mkdirSync(pathMod.join(home, d), { recursive: true });
+      fsMod.writeFileSync(pathMod.join(home, d, "keep.txt"), d);
+    }
+    fsMod.mkdirSync(pathMod.join(home, "memory", "old"));
+    const url = (await import("url")).pathToFileURL(pathMod.join(process.cwd(), "skills", "filesystem_skill", "index.ts")).href;
+    const calls = [
+      ...["memory", "memory/", "memory/.", "sandbox/../memory", "sandbox", ".", "output", "uploads", pathMod.join(home, "memory")]
+        .map(filePath => ({ action: "delete", filePath })),
+      { action: "rename", filePath: "memory", destPath: "sandbox/m" },
+      { action: "rename", filePath: "sandbox/keep.txt", destPath: "output" },
+      { action: "delete", filePath: "memory/old" },
+      { action: "read", filePath: "uploads/keep.txt" },
+      { action: "read", filePath: "uploads/../../package.json" },
+    ];
+    const script = pathMod.join(home, "run.mts");
+    fsMod.writeFileSync(script, `const s = await import(${JSON.stringify(url)});\nconst out = [];\nfor (const c of ${JSON.stringify(calls)}) out.push(JSON.parse(await s.execute(c)));\nconsole.log(JSON.stringify(out));\n`);
+    try {
+      const run = spawnSync(process.execPath, [pathMod.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs"), script],
+        { cwd: home, encoding: "utf8", env: { ...process.env, DATA_DIR: data }, timeout: 60_000 });
+      assert.strictEqual(run.status, 0, run.stderr);
+      const out = JSON.parse(run.stdout.trim().split("\n").pop()!);
+      calls.slice(0, 11).forEach((c, i) => {
+        assert.strictEqual(out[i].status, "error", JSON.stringify(c));
+        assert.match(out[i].error, /whole \w+ folder cannot be deleted, moved or replaced/, JSON.stringify(c));
+      });
+      assert.strictEqual(out[11].status, "ok", "a folder inside is still deleted");
+      assert.strictEqual(out[12].data, "data/uploads", "uploads are read from DATA_DIR, where the server puts them");
+      assert.strictEqual(out[13].status, "error");
+      for (const d of ["sandbox", "memory", "output", "data/uploads"]) assert.ok(fsMod.existsSync(pathMod.join(home, d, "keep.txt")), d);
+    } finally {
+      fsMod.rmSync(home, { recursive: true, force: true });
     }
   });
 

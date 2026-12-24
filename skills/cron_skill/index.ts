@@ -134,6 +134,8 @@ interface CronFields {
   daysOfMonth: number[];
   months: number[];
   daysOfWeek: number[];
+  /** Both day fields are restricted: the job runs when either one matches, as in standard cron. */
+  eitherDay: boolean;
 }
 
 // Strict token regex: only digits, *, -, /, , allowed
@@ -196,7 +198,9 @@ function parseCron(expr: string): CronFields {
     hours: parseField(parts[1], 0, 23),
     daysOfMonth: parseField(parts[2], 1, 31),
     months: parseField(parts[3], 1, 12),
-    daysOfWeek: parseField(parts[4], 0, 6),
+    // 7 is Sunday too.
+    daysOfWeek: [...new Set(parseField(parts[4], 0, 7).filter(d => d < 7 || !parts[4].startsWith("*")).map(d => d % 7))],
+    eitherDay: !parts[2].startsWith("*") && !parts[4].startsWith("*"),
   };
 }
 
@@ -251,10 +255,11 @@ function dateInTz(date: Date, timezone?: string): {
 }
 
 function matchesFields(fields: CronFields, dt: ReturnType<typeof dateInTz>): boolean {
+  const dom = fields.daysOfMonth.includes(dt.day);
+  const dow = fields.daysOfWeek.includes(dt.dow);
   return (
     fields.months.includes(dt.month) &&
-    fields.daysOfMonth.includes(dt.day) &&
-    fields.daysOfWeek.includes(dt.dow) &&
+    (fields.eitherDay ? dom || dow : dom && dow) &&
     fields.hours.includes(dt.hour) &&
     fields.minutes.includes(dt.minute)
   );

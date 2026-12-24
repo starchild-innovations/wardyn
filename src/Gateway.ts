@@ -10,7 +10,7 @@ import { runAgentLoop, abortAllAgentLoops } from "./orchestrator/agentLoop.js";
 import { isSkillOff } from "./security/unsupervisedSkills.js";
 import { Message } from "./types.js";
 import { loadKeys, storeKey } from "./security/keyVault.js";
-import { sendTelegramReply, extractChatId } from "./channels/telegram.js";
+import { sendTelegramReply, logTelegramFailure, extractChatId } from "./channels/telegram.js";
 import { sendDiscordReply, extractChannelId, startDiscordBot, isDiscordBotRunning } from "./channels/discord.js";
 import { startWhatsapp, isWhatsappRunning } from "./channels/whatsapp.js";
 import { sendSlackReply, extractSlackChannelId, isSlackBotMessage, isSlackUrlVerification, isSlackMessageEvent, getSlackSigningSecret, verifySlackSignature } from "./channels/slack.js";
@@ -51,6 +51,7 @@ import {
   clearSessionCookie,
   validateApiToken,
   assertProdAuthConfig,
+  weakCookieSecretWarning,
 } from "./security/auth.js";
 import { verifyDiscordSignature } from "./channels/discord.js";
 import { sqliteRateLimit } from "./security/rateLimit.js";
@@ -59,6 +60,7 @@ import { paths } from "./paths.js";
 import { readMemoryFiles, saveMemoryFiles, seedPersonalFiles } from "./memoryFiles.js";
 import { hostGuard } from "./security/localGuard.js";
 import { jsonErrorHandler } from "./security/httpErrors.js";
+import { surfaceSplit } from "./security/surfaceSplit.js";
 dotenv.config();
 
 // A missing or short secret is a setup step, not a crash: print the message
@@ -69,6 +71,8 @@ try {
   console.error((err as Error).message);
   process.exit(1);
 }
+const weakSecret = weakCookieSecretWarning();
+if (weakSecret) console.warn(`[startup] ${weakSecret}`);
 
 const APP_ROOT = process.env.APP_ROOT || process.cwd();
 const BOOT_START = Date.now();
@@ -142,24 +146,7 @@ app.use((_req, res, next) => {
 // Public port hosts /webhook/*, /health, /ws chat.
 const ADMIN_PORT = Number(process.env.ADMIN_PORT) || 0; // 0 = same listener as public
 const ADMIN_HOST = process.env.ADMIN_HOST || "127.0.0.1";
-const ADMIN_ONLY_PREFIXES = ["/api/", "/ui", "/chat", "/canvas", "/output", "/uploads", "/login"];
-const PUBLIC_ONLY_PREFIXES = ["/webhook/"];
-
-function isAdminOnly(url: string): boolean {
-  return ADMIN_ONLY_PREFIXES.some(p => url === p || url.startsWith(p + (p.endsWith("/") ? "" : "/")) || url.startsWith(p + "?"));
-}
-function isPublicOnly(url: string): boolean {
-  return PUBLIC_ONLY_PREFIXES.some(p => url.startsWith(p));
-}
-
-app.use((req, res, next) => {
-  if (!ADMIN_PORT) return next();
-  const port = (req.socket as any).localPort as number | undefined;
-  const onAdmin = port === ADMIN_PORT;
-  if (onAdmin && isPublicOnly(req.path)) return res.status(404).json({ ok: false, error: "not found" });
-  if (!onAdmin && isAdminOnly(req.path)) return res.status(404).json({ ok: false, error: "not found" });
-  next();
-});
+if (ADMIN_PORT) app.use(surfaceSplit(ADMIN_PORT));
 
 // --- Auth routes (must precede gated routes) ---
 app.get("/login", (_req, res) => res.sendFile(path.join(APP_ROOT, "public", "login.html")));
@@ -568,7 +555,7 @@ app.post('/webhook/telegram', rateLimit, async (req, res) => {
     const pairing = checkPairing("telegram", String(chatId || "unknown"));
     if (!pairing.approved) {
       if (chatId) {
-        try { await sendTelegramReply(chatId, pairingMessage("telegram", pairing.code!)); } catch {}
+        try { await sendTelegramReply(chatId, pairingMessage("telegram", pairing.code!)); } catch (e) { logTelegramFailure(e); }
       }
       return res.json({ ok: true, pairing: "required" });
     }
@@ -580,14 +567,14 @@ app.post('/webhook/telegram', rateLimit, async (req, res) => {
     });
     if (result.final) {
       if (chatId) {
-        try { await sendTelegramReply(chatId, result.final); } catch {}
+        try { await sendTelegramReply(chatId, result.final); } catch (e) { logTelegramFailure(e); }
       }
     }
     res.json(result);
   } catch (err: any) {
     if (replyTo) {
       // The user has been told; a 2xx stops Telegram re-sending (and re-running) the update.
-      try { await sendTelegramReply(replyTo as any, chatErrorReply(err)); } catch {}
+      try { await sendTelegramReply(replyTo as any, chatErrorReply(err)); } catch (e) { logTelegramFailure(e); }
       return res.json({ ok: false, replied: true, error: err.message });
     }
     res.status(500).json({ ok: false, error: err.message });

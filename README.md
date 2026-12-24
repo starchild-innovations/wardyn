@@ -45,7 +45,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `HYPERLIQUID_CONFIRM_TRADES` | no | on | Despite the name, there is no per-trade confirmation: this switch turns on the trading gate, which blocks scheduled-job trades. Set to `false` to remove that block too. Not recommended. |
 | `API_TOKEN` | **yes** | — | At least 24 characters; used for both header auth and login. Wardyn refuses to start without it. |
 | `KEY_PASSPHRASE` | **yes** | — | Decrypts the provider/key vault. |
-| `COOKIE_SECRET` | **yes** | — | Signs browser session cookies. |
+| `COOKIE_SECRET` | **yes** | — | Signs browser session cookies. Startup and `npm run doctor` warn when it is shorter than 24 characters. |
 | `DATA_DIR` | no | the folder Wardyn is started from | Where the database, logs and other state go. See **Filesystem layout** below. |
 | `AGENT_MAX_ITERATIONS` | no | `150` | Most model-and-tool steps one request may take before Wardyn stops it. |
 | `DEFAULT_THINKING_LEVEL` | no | `medium` | Thinking level for new chats: `off`, `minimal`, `low`, `medium`, `high` or `xhigh`. Each chat can change it. |
@@ -53,7 +53,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `PORT` | no | `3000` | Public listener port (`/health`, `/webhook/*`, `/ws`). |
 | `ALLOWED_HOSTS` | no | — | Extra host names Wardyn answers to. By default it answers only `localhost`, `127.0.0.1`, `[::1]` and `HOST`. Add your domain if your reverse proxy passes the original Host header, and add the tunnel's host name when testing webhooks through ngrok or cloudflared (they pass their own host name). |
 | `HOST` | no | `127.0.0.1` | Address to listen on. Keep loopback and put a reverse proxy in front for TLS. The Docker image sets `0.0.0.0` inside the container; publish its ports on `127.0.0.1`. |
-| `ADMIN_PORT` | no | — | If set, `/api/*`, `/ui`, `/output` move to this listener only. |
+| `ADMIN_PORT` | no | — | If set, the admin paths (`/login`, `/api/*`, `/ui`, `/chat`, `/canvas`, `/output`, `/uploads`) answer on this listener only. |
 | `ADMIN_HOST` | no | `127.0.0.1` | Bind host for the admin listener (`0.0.0.0` in the Docker image). |
 | `TRUST_PROXY` | no | `loopback` | Passed to `app.set('trust proxy', …)`. |
 | `BODY_LIMIT` | no | `1mb` | Request body cap. |
@@ -117,7 +117,8 @@ model provider each time it runs.
 
 The bundled Hyperliquid skill trades on the **live** exchange. With a wallet key in
 `HYPERLIQUID_PRIVATE_KEY`, it places real orders as soon as you ask in chat,
-with no separate confirmation step. Scheduled jobs (heartbeat and cron) cannot trade unless you
+with no separate confirmation step. A stop loss or take profit that gives no price of its own may
+fill up to 10% past its trigger price. Scheduled jobs (heartbeat and cron) cannot trade unless you
 set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want trading.
 
 ## Important: code execution
@@ -406,7 +407,10 @@ Features that matter for single-operator production use:
   snapshot immediately after writing. Validation failure exits code 2, so
   a broken archive never lands in your rotation. Backup and restore use the
   same folders as the server, so they follow `DATA_DIR` (from the
-  environment or `.env`); if no database is found the backup says so
+  environment or `.env`); the files the skills keep in the folder Wardyn is
+  started from (reminders, cron jobs, watchlists, portfolio, memory notes) are
+  added as `app-folder/`. `sandbox/`, `output/` and `uploads/` are not backed
+  up. If no database is found the backup says so
   instead of reporting success.
 - **Heartbeat safety** — smart-mode triage prompts are scanned through
   SafetySpine before execution; blocks are routed to the audit log.
@@ -465,9 +469,10 @@ The server's own state resolves from `DATA_DIR` (default: `process.cwd()`):
   `WorkingDirectory=`.
 - The built-in skills use the folder Wardyn is started from, not `DATA_DIR`,
   for their own files: `sandbox/`, `output/`, the memory notes the filesystem
-  skill writes to `memory/`, `config/cron_jobs.json` and
-  `config/reminders.json`. The filesystem and PDF skills also look for
-  uploaded files in `uploads/` there.
+  skill writes to `memory/`, and `cron_jobs.json`, `reminders.json`,
+  `watchlists.json` and `portfolio.json` in `config/`. Uploaded files are the
+  exception: the filesystem and PDF skills read them from `uploads/` under
+  `DATA_DIR`, where the server puts them.
 
 What does live under `DATA_DIR`:
 

@@ -8,7 +8,7 @@ Actions:
 - pause: Temporarily disable a job. Args: { action: "pause", id: "abc123" }
 - resume: Re-enable a paused job. Args: { action: "resume", id: "abc123" }
 - check: Take the jobs that are due now. Wardyn does this itself every minute; calling it marks them as run without running them. Args: { action: "check" }
-Schedule formats: Standard 5-field cron (min hour dom month dow) or shorthands: @hourly, @daily, @weekly, @monthly
+Schedule formats: Standard 5-field cron (min hour dom month dow) or shorthands: @hourly, @daily, @weekly, @monthly. Weekday 0 and 7 are both Sunday. When day-of-month and weekday are both given, the job runs on days that match either one (`0 9 1 * 1` = the 1st and every Monday).
 Timezone: Optional IANA timezone per job (e.g. America/New_York, Europe/London). Defaults to server local time.
 Task types: "message" (shows text), "skill_call" (returns skill name + args — validated on create)
 Guardrails: Max 50 jobs, 10KB skillArgs limit, 2000 char message limit, 100 char name limit

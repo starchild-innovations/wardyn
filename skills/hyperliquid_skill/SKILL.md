@@ -39,6 +39,12 @@ Trade on Hyperliquid DEX -- spot and perpetual futures.
 ```json
 { "action": "place_order", "symbol": "BTC", "side": "sell", "size": 0.01, "trigger_price": 60000, "tp_sl": "sl" }
 ```
+Once BTC reaches $60,000 this sells at the market price, but not below $54,000: without `price`, the limit is 10% past
+`trigger_price` (below it for a sell, above it for a buy), the slippage Hyperliquid documents for its own market stops. In a faster fall
+than that the order may not fill. Send `price` to set your own limit; one better than the trigger price may never fill.
+
+If the connection fails while an order or cancel is being sent, the reply says it is not known whether it went through.
+Check `open_orders` and `positions` before sending it again.
 
 ### Set 10x isolated leverage on SOL
 ```json
@@ -62,7 +68,7 @@ Set via: Setup page > Skill Secrets > hyperliquid_skill
 | `symbol` | string | Trading symbol: BTC, ETH, SOL, etc. |
 | `side` | string | buy or sell (any letter case; long and short mean the same). Any other value is refused and nothing is sent. |
 | `size` | number | Order size in base asset units |
-| `price` | number | Limit price. Required for limit orders: without it the order is refused and nothing is sent. |
+| `price` | number | Limit price. Required for limit orders: without it the order is refused and nothing is sent. For a stop loss or take profit it is optional: the worst price the triggered order may fill at (default: 10% past `trigger_price`). |
 | `order_type` | string | limit (default) or market, in any letter case. Any other value is refused. |
 | `tif` | string | Gtc, Ioc, or Alo |
 | `reduce_only` | boolean | Reduce-only order (default: false) |

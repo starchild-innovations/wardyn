@@ -45,7 +45,7 @@ export const parameters = {
     },
     price: {
       type: "number",
-      description: "Limit price. Required for limit orders: without it the order is refused. For market orders, omit or set to 0.",
+      description: "Limit price. Required for limit orders: without it the order is refused. For market orders, omit or set to 0. For a stop loss or take profit, omit it to fill within 10% of trigger_price; if given, it is the worst price the triggered order may fill at.",
     },
     order_type: {
       type: "string",
@@ -251,6 +251,53 @@ export function exchangeError(reply: any): string | null {
 const NOT_UNDERSTOOD =
   "The exchange's reply was not understood, so it is not known whether this went through. Check open_orders and positions before trying again.";
 
+/**
+ * True when a request may have reached the exchange although no usable answer
+ * came back: a timeout, a dropped connection, a gateway error. The SDK reports
+ * the first two as code NETWORK_ERROR.
+ */
+export function outcomeUnknown(err: any): boolean {
+  if (err?.code === "NETWORK_ERROR" || Number(err?.code) >= 500) return true;
+  return /time(d )?[ -]?out|ECONNRESET|ECONNABORTED|EPIPE|socket hang up|network error|no response received|null or undefined response/i
+    .test(`${err?.code ?? ""} ${err?.message ?? err}`);
+}
+
+const orderUnknown = (err: any): string =>
+  `The connection to the exchange failed (${err?.message ?? err}), so it is not known whether this went through. ` +
+  "Check open_orders and positions before trying again.";
+
+/** Exchange price rules: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size */
+async function sizeDecimals(sdk: any, symbol: string, isSpot: boolean): Promise<number> {
+  const list = isSpot
+    ? (await sdk.info.spot.getSpotMeta())?.tokens
+    : (await sdk.info.perpetuals.getMeta())?.universe;
+  const names = [symbol, `${symbol}-${isSpot ? "SPOT" : "PERP"}`];
+  const n = Number((list ?? []).find((a: any) => names.includes(String(a?.name).toUpperCase()))?.szDecimals ?? NaN);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`Cannot find the price rules for ${symbol}. Check symbol name. Nothing was sent.`);
+  return n;
+}
+
+// The slippage Hyperliquid documents for its own market stop and take-profit orders.
+const TRIGGER_SLIPPAGE = 0.1;
+
+/**
+ * The worst price a stop loss or take profit may fill at once it triggers. It
+ * is measured from the trigger price, not from today's price: a stop far from
+ * the market would otherwise carry a limit it can never fill at. Rounded to
+ * what the exchange accepts: 5 significant figures (whole numbers are always
+ * allowed) and at most 6 (perp) or 8 (spot) decimals less the size decimals.
+ */
+export function triggerLimitPrice(triggerPx: number, isBuy: boolean, szDecimals: number, isSpot: boolean): number {
+  const raw = triggerPx * (isBuy ? 1 + TRIGGER_SLIPPAGE : 1 - TRIGGER_SLIPPAGE);
+  const bySize = (isSpot ? 8 : 6) - szDecimals;
+  const byFigures = 4 - Math.floor(Math.log10(raw));
+  const px = Number(raw.toFixed(Math.max(0, Math.min(bySize, byFigures))));
+  if (!(px > 0) || (isBuy ? px <= triggerPx : px >= triggerPx)) {
+    throw new Error(`Cannot work out a valid limit for trigger_price ${triggerPx}. Give a price as well. Nothing was sent.`);
+  }
+  return px;
+}
+
 /** Test hook: use a stand-in SDK instead of connecting to the exchange. */
 export function __setSdkForTests(fake: any, address = ""): void {
   sdk = fake;
@@ -279,6 +326,10 @@ async function handlePlaceOrder(args: any): Promise<string> {
   const isBuy = side === "buy";
   const reduceOnly = args.reduce_only ?? false;
 
+  if (!limitPx && trigger) {
+    limitPx = triggerLimitPrice(trigger.triggerPx, isBuy, await sizeDecimals(sdk, symbol, isSpot), isSpot);
+  }
+
   // For market orders we need to get current price and add slippage
   if (!limitPx) {
     const mids = await sdk.info.getAllMids();
@@ -294,11 +345,11 @@ async function handlePlaceOrder(args: any): Promise<string> {
   // Build order params
   const coin = isSpot ? `${symbol}-SPOT` : `${symbol}-PERP`;
 
-  let orderResult: any;
+  let order: any;
 
   if (trigger) {
     // Trigger order (SL/TP)
-    orderResult = await sdk.exchange.placeOrder({
+    order = {
       coin,
       is_buy: isBuy,
       sz: args.size,
@@ -311,16 +362,24 @@ async function handlePlaceOrder(args: any): Promise<string> {
         },
       },
       reduce_only: true,
-    });
+    };
   } else {
-    orderResult = await sdk.exchange.placeOrder({
+    order = {
       coin,
       is_buy: isBuy,
       sz: args.size,
       limit_px: limitPx,
       order_type: { limit: { tif } },
       reduce_only: reduceOnly,
-    });
+    };
+  }
+
+  let orderResult: any;
+  try {
+    orderResult = await sdk.exchange.placeOrder(order);
+  } catch (err) {
+    if (outcomeUnknown(err)) return JSON.stringify({ ok: false, error: orderUnknown(err) });
+    throw err;
   }
 
   // A refusal from the exchange is a failure, never a success.
@@ -371,7 +430,13 @@ async function handleCancelOrder(args: any): Promise<string> {
     ? `${args.symbol.toUpperCase()}-SPOT`
     : `${args.symbol.toUpperCase()}-PERP`;
 
-  const result = await sdk.exchange.cancelOrder({ coin, o: args.order_id });
+  let result: any;
+  try {
+    result = await sdk.exchange.cancelOrder({ coin, o: args.order_id });
+  } catch (err) {
+    if (outcomeUnknown(err)) return JSON.stringify({ ok: false, error: orderUnknown(err), orderId: args.order_id });
+    throw err;
+  }
   const refused = exchangeError(result);
   if (refused) return JSON.stringify({ ok: false, error: refused, orderId: args.order_id });
   if (!result?.response?.data?.statuses?.length) {
@@ -398,7 +463,7 @@ async function handleCancelAll(args: any): Promise<string> {
       if (refused) errors.push(`${order.coin} #${order.oid}: ${refused}`);
       else cancelled++;
     } catch (err: any) {
-      errors.push(`${order.coin} #${order.oid}: ${err.message}`);
+      errors.push(`${order.coin} #${order.oid}: ${outcomeUnknown(err) ? orderUnknown(err) : err.message}`);
     }
   }
 
