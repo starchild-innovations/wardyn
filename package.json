@@ -1,6 +1,6 @@
 {
   "name": "wardyn",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Self-hosted agent gateway with LLM skill runtime",
   "author": "Starchild Innovations LLC",
   "license": "MIT",
