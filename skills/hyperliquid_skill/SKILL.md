@@ -43,6 +43,11 @@ Once BTC reaches $60,000 this sells at the market price, but not below $54,000: 
 `trigger_price` (below it for a sell, above it for a buy), the slippage Hyperliquid documents for its own market stops. In a faster fall
 than that the order may not fill. Send `price` to set your own limit; one better than the trigger price may never fill.
 
+The reply to `place_order` gives the order `type` (`market`, `limit`, `stop_loss` or `take_profit`), its `triggerPrice` if it
+has one, the `requestedSize`, and the `filledSize` once something was filled. `status` is `filled`, `partially_filled` (with the
+`unfilledSize`), `resting` (an open limit order) or `waiting_for_trigger` (a stop loss or take profit that has not traded yet).
+Tell the user the filled size, not only that the order was filled.
+
 If the connection fails while an order or cancel is being sent, the reply says it is not known whether it went through.
 Check `open_orders` and `positions` before sending it again.
 

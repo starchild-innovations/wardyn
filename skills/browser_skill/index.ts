@@ -3,8 +3,9 @@ import type { Browser, BrowserContext, Page } from "playwright";
 import { promises as fs } from "fs";
 import path from "path";
 import { URL } from "url";
-import dns from "dns/promises";
+import type { LookupFunction } from "net";
 import type { Message } from "../../src/types.js";
+import { refusedHost, startGuardedProxy } from "../../src/security/ssrfGuard.js";
 
 /* ────────────────────── parameters ────────────────────── */
 
@@ -47,75 +48,40 @@ export const parameters = {
 
 /* ────────────────────── SSRF protection ────────────────────── */
 
-const BLOCKED_HOSTS = new Set([
-  "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "metadata.google.internal",
-  "169.254.169.254",
-]);
-
-const PRIVATE_RANGES = [
-  { start: 0x0A000000, end: 0x0AFFFFFF },   // 10.0.0.0/8
-  { start: 0xAC100000, end: 0xAC1FFFFF },   // 172.16.0.0/12
-  { start: 0xC0A80000, end: 0xC0A8FFFF },   // 192.168.0.0/16
-  { start: 0x7F000000, end: 0x7FFFFFFF },   // 127.0.0.0/8
-  { start: 0xA9FE0000, end: 0xA9FEFFFF },   // 169.254.0.0/16 (link-local)
-];
-
-function ipToInt(ip: string): number {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((p) => isNaN(p) || p < 0 || p > 255)) return -1;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
-function isPrivateIp(ip: string): boolean {
-  const n = ipToInt(ip);
-  if (n < 0) return false;
-  return PRIVATE_RANGES.some((r) => n >= r.start && n <= r.end);
-}
-
+/** Refuses an address the user or the model gave that is plainly not public. */
 function assertSafeUrl(raw: string): URL {
   if (!/^https?:\/\//i.test(raw)) throw new Error("URL must start with http:// or https://");
   const parsed = new URL(raw);
   const host = parsed.hostname.toLowerCase();
 
-  if (BLOCKED_HOSTS.has(host)) throw new Error(`Blocked: navigation to ${host} is not allowed (SSRF protection)`);
-  if (isPrivateIp(host)) throw new Error(`Blocked: navigation to private IP ${host} is not allowed (SSRF protection)`);
-
-  // Block IPv6 shorthand for loopback / private
   if (host.startsWith("[")) throw new Error("Blocked: IPv6 addresses are not allowed");
-  // Block 0.x.x.x (alternative loopback)
-  if (/^0\./.test(host)) throw new Error("Blocked: navigation to 0.x.x.x is not allowed");
+  const why = refusedHost(host);
+  if (why) throw new Error(`Blocked: navigation to ${host} is not allowed (${why}, SSRF protection)`);
 
   return parsed;
 }
 
-/** Check if a hostname resolves to a private/blocked IP (catches redirects & DNS rebinding). */
-async function isBlockedHost(hostname: string): Promise<boolean> {
-  if (BLOCKED_HOSTS.has(hostname)) return true;
-  if (isPrivateIp(hostname)) return true;
-  if (hostname.startsWith("[") || /^0\./.test(hostname)) return true;
+const blockedText = (hosts: string): string =>
+  `Blocked: ${hosts} was not opened (SSRF protection). Private, local and cloud-metadata addresses are refused, and so is a name with no public address.`;
+
+/** Open a URL, and report a refusal by the proxy (of the address itself, or of one it redirects to) as an error. */
+async function openUrl(s: BrowserSession, page: Page, url: string, options: Parameters<Page["goto"]>[1]): Promise<void> {
+  assertSafeUrl(url);
+  s.refused.clear();
   try {
-    const { address } = await dns.lookup(hostname);
-    if (BLOCKED_HOSTS.has(address) || isPrivateIp(address)) return true;
-  } catch {
-    // DNS failure — allow (will fail at network level anyway)
+    await page.goto(url, options);
+  } catch (err: any) {
+    if (s.refused.size > 0 && /ERR_TUNNEL_CONNECTION_FAILED/.test(err?.message)) throw new Error(blockedText([...s.refused].join(", ")));
+    throw err;
   }
-  return false;
+  const landed = new URL(page.url()).hostname.replace(/^\[|\]$/g, "");
+  if (s.refused.has(landed)) throw new Error(blockedText(landed));
 }
 
-/** Install a request interceptor on the context that blocks all requests to private/internal hosts. */
-async function installSsrfGuard(context: BrowserContext): Promise<void> {
-  await context.route("**/*", async (route) => {
-    try {
-      const url = new URL(route.request().url());
-      if (await isBlockedHost(url.hostname.toLowerCase())) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-    } catch {
-      // Malformed URL — let it through to fail naturally
-    }
-    await route.continue();
-  });
+/** Test hook: how the browser's proxy looks names up. */
+let testLookup: LookupFunction | undefined;
+export function __setLookupForTests(lookup?: LookupFunction): void {
+  testLookup = lookup;
 }
 
 /* ────────────────────── session management ────────────────────── */
@@ -127,6 +93,8 @@ interface BrowserSession {
   activeTab: number;
   lastUsed: number;
   resourcePolicy: { blockImages: boolean; blockFonts: boolean };
+  /** Hosts the proxy refused since the last page was opened. */
+  refused: Set<string>;
 }
 
 const sessions = new Map<string, BrowserSession>();
@@ -183,15 +151,26 @@ async function getSession(args: any, meta?: Message): Promise<BrowserSession> {
   const blockImages = args.blockImages !== false; // default true
   const blockFonts = args.blockFonts !== false;   // default true
 
-  const browser = await chromium.launch({ headless: true });
+  // Everything the browser loads goes through this proxy, which refuses private,
+  // local and cloud-metadata addresses when it connects. That covers redirects,
+  // frames, scripts and WebSockets, and names that change their address (DNS
+  // rebinding). An interceptor (context.route) would not: Playwright does not
+  // hand it redirected requests.
+  const refused = new Set<string>();
+  const proxy = await startGuardedProxy({ lookup: testLookup, onRefused: (host) => { if (refused.size < 50) refused.add(host); } });
+  const browser = await chromium.launch({
+    headless: true,
+    proxy: { server: proxy.url },
+    // WebRTC would otherwise send UDP packets around the proxy.
+    args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+  })
+    .catch((err) => { proxy.close(); throw err; });
+  browser.on("disconnected", () => proxy.close());
   const context = await browser.newContext({
     viewport: { width: 1280, height: 720 },
     userAgent:
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
   });
-
-  // SSRF guard — block all requests to private/internal hosts (covers redirects)
-  await installSsrfGuard(context);
 
   // Apply resource blocking policy
   const blockPatterns: string[] = [];
@@ -211,6 +190,7 @@ async function getSession(args: any, meta?: Message): Promise<BrowserSession> {
     activeTab: 0,
     lastUsed: Date.now(),
     resourcePolicy: { blockImages, blockFonts },
+    refused,
   };
   sessions.set(sid, s);
   startCleanupLoop();
@@ -324,9 +304,8 @@ async function doAction(
     case "navigate": {
       const { url } = args;
       if (!url || typeof url !== "string") throw new Error("url is required for navigate");
-      assertSafeUrl(url);
       const waitUntil = args.waitUntil ?? "domcontentloaded";
-      await p.goto(url, { waitUntil, timeout: Math.max(timeout, 15000) });
+      await openUrl(s, p, url, { waitUntil, timeout: Math.max(timeout, 15000) });
       const title = await p.title();
       const text = await p.innerText("body").catch(() => "");
       const snippet = text.replace(/\s+/g, " ").trim().slice(0, 3000);
@@ -509,7 +488,7 @@ async function doAction(
       s.pages.push(newPage);
       s.activeTab = s.pages.length - 1;
       if (url) {
-        await newPage.goto(url, { waitUntil: "domcontentloaded", timeout });
+        await openUrl(s, newPage, url, { waitUntil: "domcontentloaded", timeout });
       }
       return ok("open_tab", { text: `tab ${s.activeTab} opened`, url: url ?? "about:blank" }, start);
     }

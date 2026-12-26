@@ -42,7 +42,9 @@ Call name: "browser_skill"
 - `blockFonts`: Block font loading (default: true). Set false for visual fidelity.
 
 ## Security
-- SSRF protection: localhost, 127.0.0.1, private IP ranges (10.x, 172.16-31.x, 192.168.x), link-local, and cloud metadata endpoints are blocked.
+- SSRF protection: localhost, private and other reserved IP ranges (IPv4 and IPv6), link-local and cloud metadata addresses are blocked. The browser reaches the network only through a proxy inside Wardyn that looks each name up and checks the address it then connects to. So the check also covers redirects, frames, scripts, images and WebSockets, and names that change their address (DNS rebinding). WebRTC is not allowed to go around the proxy.
+- The browser does not use a proxy set on the computer.
+- It does not judge public sites: any public address can be opened, and what a page says is not checked.
 - evaluate is disabled by default — requires `unsafe: true` flag.
 - Sessions are isolated per user/channel with 5-minute idle TTL.
 

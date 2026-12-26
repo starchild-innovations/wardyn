@@ -84,8 +84,14 @@ async function main() {
   await check("audit chain", () => {
     try {
       const r = auditLogger.verifyChain();
+      if (r.state === "tampered") {
+        const pruned = r.brokenPruned > 0 ? `, and ${r.brokenPruned} in events since pruned` : "";
+        return { level: "fail", detail: `${r.brokenLinks.length} broken link(s) of ${r.totalChecked}${pruned}` };
+      }
+      if (r.state === "start-unknown") {
+        return { level: "warn", detail: `${r.totalChecked} events, consistent, but older ones were removed and there is no record of whether the clean-up of an earlier version did it` };
+      }
       if (r.totalChecked === 0) return { level: "ok", detail: "no events yet" };
-      if (!r.valid) return { level: "fail", detail: `${r.brokenLinks.length} broken link(s) of ${r.totalChecked}` };
       return { level: "ok", detail: `${r.totalChecked} events, chain valid` };
     } catch (e: any) { return { level: "fail", detail: e.message }; }
   });

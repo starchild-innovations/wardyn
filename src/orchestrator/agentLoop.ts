@@ -13,7 +13,7 @@ import { alreadyRanText, cutOffReplyText, finalReplyText, replayableTurns } from
 import { inSessionTurn } from "./sessionQueue.js";
 import {
   Session, SessionMessage, ThinkingLevel, THINKING_LEVELS,
-  getOrCreateSession, appendToSession, compactIfNeeded, saveSession
+  getOrCreateSession, appendToSession, compactIfNeeded, saveSession, UNREADABLE_CHAT_NOTICE
 } from "./sessionStore.js";
 
 // Phrases that ENTER strategist mode (intentional, not accidental)
@@ -169,6 +169,10 @@ async function runTurn(
   }
   const strategistActive = session.strategistMode;
 
+  // The stored chat could not be read. saveSession keeps it apart, and this
+  // turn's reply (shown and stored) starts by saying so.
+  const notice = session.unreadable ? `${UNREADABLE_CHAT_NOTICE}\n\n` : "";
+
   // Per-session thinking-level control. "/thinking high" updates the session
   // and persists across turns.
   const thinkingMatch = msg.text.match(THINKING_TRIGGER);
@@ -237,7 +241,7 @@ async function runTurn(
     const quota = checkLLMQuota(msg.userId);
     if (!quota.allowed) {
       const mins = Math.ceil(quota.resetInMs / 60_000);
-      const finalText = `Rate limit reached. You have used all ${100} LLM calls this hour. Resets in ~${mins} minutes.`;
+      const finalText = `${notice}Rate limit reached. You have used all ${100} LLM calls this hour. Resets in ~${mins} minutes.`;
       appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
       saveSession(session);
       return { final: finalText, toolResults, sessionId: sid };
@@ -250,9 +254,9 @@ async function runTurn(
     if (!llmResponse.tool_calls) {
       // An empty reply becomes a plain notice, so the user sees what happened
       // and the session never stores an empty assistant turn.
-      const finalText = llmResponse.truncated
+      const finalText = notice + (llmResponse.truncated
         ? cutOffReplyText(llmResponse.text, llmResponse.cutToolCalls)
-        : finalReplyText(llmResponse.text, ranTools);
+        : finalReplyText(llmResponse.text, ranTools));
       log(msg.id, { final: finalText, toolResults });
 
       // Save assistant reply to session
@@ -370,7 +374,7 @@ async function runTurn(
     saveSession(session);
 
     if (loopRefusals >= MAX_LOOP_REFUSALS) {
-      const finalText = loopStopText(lastLoopRefusal, lastRefusalKind);
+      const finalText = notice + loopStopText(lastLoopRefusal, lastRefusalKind);
       log(msg.id, { final: finalText, toolResults });
       appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
       saveSession(session);
@@ -378,7 +382,7 @@ async function runTurn(
     }
   }
 
-  const finalText = "Stopped: iteration limit reached.";
+  const finalText = notice + "Stopped: iteration limit reached.";
   log(msg.id, { final: finalText, toolResults });
 
   appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
@@ -400,10 +404,14 @@ async function runTurn(
         ? `[Partial response — error after ${completedToolNames.length} tool call(s) (${completedToolNames.slice(-3).join(", ")}). Reason: ${err?.message ?? err}. You can retry.]`
         : `[Error before any tool calls completed: ${err?.message ?? err}. You can retry.]`;
     log(msg.id, { error: err?.message ?? String(err), aborted, toolResults });
-    appendToSession(session, { role: "assistant", content: partialNote, ts: Date.now() });
+    appendToSession(session, { role: "assistant", content: notice + partialNote, ts: Date.now() });
     saveSession(session);
     if (!aborted && ranTools.length > 0 && err instanceof Error) {
       err.message += `\n${alreadyRanText(ranTools)}`;
+    }
+    if (notice && err instanceof Error) {
+      err.message += `\n${UNREADABLE_CHAT_NOTICE}`;
+      (err as any).userNote = UNREADABLE_CHAT_NOTICE; // chat channels do not show err.message
     }
     throw err;
   }

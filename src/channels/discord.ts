@@ -21,6 +21,11 @@ export interface DiscordIncoming {
   text: string;
 }
 
+/** The chat a Discord channel or DM uses: its own, as /webhook/discord and the other channels do. */
+export function discordSessionId(channelId: string): string {
+  return `discord:${channelId}`;
+}
+
 /**
  * What the bot does with one message: ignore it, answer with a pairing code, or
  * hand it to the agent. An unpaired DM or channel never reaches the agent and its
@@ -29,7 +34,7 @@ export interface DiscordIncoming {
 export async function routeDiscordMessage(
   m: DiscordIncoming,
   reply: (text: string) => Promise<void>,
-  answer: (msg: Message) => Promise<string | undefined>,
+  answer: (msg: Message, sessionId: string) => Promise<string | undefined>,
 ): Promise<"ignored" | "pairing" | "answered"> {
   if (m.authorIsBot) return "ignored";
   // Only when mentioned or in a DM
@@ -42,7 +47,10 @@ export async function routeDiscordMessage(
     return "pairing";
   }
 
-  const final = await answer({ id: m.id, channel: "discord", userId: m.authorId, text: m.text, ts: Date.now() });
+  const final = await answer(
+    { id: m.id, channel: "discord", userId: m.authorId, text: m.text, ts: Date.now() },
+    discordSessionId(m.channelId),
+  );
   if (final) {
     // Discord has a 2000 char limit per message — split if needed
     for (const chunk of splitMessage(final, 2000)) await reply(chunk);
@@ -104,10 +112,10 @@ export function startDiscordBot(
       await routeDiscordMessage(
         incoming,
         async (text) => { await msg.reply(text); },
-        async (normalized) => {
+        async (normalized, sessionId) => {
           // Show typing indicator while processing
           if ("sendTyping" in msg.channel) await msg.channel.sendTyping();
-          const result = await runAgentLoop(normalized, skills, getProviderKey(), { sessionId: "default" });
+          const result = await runAgentLoop(normalized, skills, getProviderKey(), { sessionId });
           return result.final;
         },
       );

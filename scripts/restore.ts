@@ -69,8 +69,13 @@ async function main() {
   if (existsSync(dbSrc)) {
     const dbDst = STATE.db;
     await fs.mkdir(path.dirname(dbDst), { recursive: true });
-    // Move existing db aside
-    if (existsSync(dbDst)) await fs.rename(dbDst, dbDst + ".pre-restore-" + Date.now());
+    // Move the existing db aside, together with its -wal and -shm files (left
+    // behind when the server did not stop cleanly). SQLite would replay a
+    // leftover -wal over the restored file and bring the newer chats back.
+    const aside = dbDst + ".pre-restore-" + Date.now();
+    for (const ext of ["", "-wal", "-shm"]) {
+      if (existsSync(dbDst + ext)) await fs.rename(dbDst + ext, aside + ext);
+    }
     await fs.copyFile(dbSrc, dbDst);
     console.log(`  db: ${statSync(dbDst).size} bytes`);
   }

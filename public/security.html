@@ -87,7 +87,7 @@
     .system-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
     .system-card h3 { font-size: 13px; font-weight: 600; color: #94a3b8; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px; display: flex; align-items: center; gap: 8px; }
     .system-detail { font-size: 12px; color: var(--text-muted); line-height: 1.6; }
-    .system-detail .row { display: flex; justify-content: space-between; padding: 3px 0; }
+    .system-detail .row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
     .system-detail .val { color: var(--text); font-family: monospace; font-size: 11px; }
     .system-detail .val.ok { color: #4ade80; }
     .system-detail .val.warn { color: #facc15; }
@@ -151,6 +151,7 @@
           <div class="row"><span>Chain Status</span><span class="val" id="chainStatus">Checking...</span></div>
           <div class="row"><span>Total Entries</span><span class="val" id="chainTotal">-</span></div>
           <div class="row"><span>Broken Links</span><span class="val" id="chainBroken">-</span></div>
+          <div class="row"><span>Older Entries</span><span class="val" id="chainOlder">-</span></div>
         </div>
         <button class="verify-btn" id="verifyChainBtn">Verify Chain Integrity</button>
       </div>
@@ -180,9 +181,9 @@
         <h3><span class="status-dot green"></span> SSRF Protection</h3>
         <div class="system-detail">
           <div class="row"><span>Status</span><span class="val ok">Active</span></div>
-          <div class="row"><span>Private IPs</span><span class="val ok">Blocked</span></div>
+          <div class="row"><span>Private Addresses</span><span class="val">Browser and hub imports: blocked, also after a redirect. Web fetch: the same for IPv4; a name that leads to a private IPv6 address is not blocked</span></div>
           <div class="row"><span>Cloud Metadata</span><span class="val ok">Blocked</span></div>
-          <div class="row"><span>DNS Rebinding</span><span class="val">Hub imports: blocked. Web fetch: checked before connecting only</span></div>
+          <div class="row"><span>DNS Rebinding</span><span class="val">Browser and hub imports: blocked. Web fetch: checked before connecting only</span></div>
           <div class="row"><span>Dangerous Schemes</span><span class="val ok">Blocked</span></div>
         </div>
       </div>
@@ -223,18 +224,6 @@
           <div class="row"><span>TTL</span><span class="val">60s inactivity</span></div>
           <div class="row"><span>Vault Buffers</span><span class="val ok">Wiped on decrypt</span></div>
           <div class="row"><span>Cache Invalidation</span><span class="val ok">On key change</span></div>
-        </div>
-      </div>
-
-      <!-- Session Integrity -->
-      <div class="system-card">
-        <h3><span class="status-dot green"></span> Session Integrity</h3>
-        <div class="system-detail">
-          <div class="row"><span>HMAC Signing</span><span class="val ok">SHA-256</span></div>
-          <div class="row"><span>Tamper Detection</span><span class="val ok">Active</span></div>
-          <div class="row"><span>Auto Backup</span><span class="val ok">On every save</span></div>
-          <div class="row"><span>Auto Repair</span><span class="val ok">Structure + recovery</span></div>
-          <div class="row"><span>Legacy Migration</span><span class="val ok">Auto re-sign</span></div>
         </div>
       </div>
 
@@ -540,13 +529,25 @@ async function loadChainStatus() {
     const status = document.getElementById('chainStatus');
     const total = document.getElementById('chainTotal');
     const broken = document.getElementById('chainBroken');
+    const older = document.getElementById('chainOlder');
     total.textContent = j.totalChecked;
-    broken.textContent = j.brokenLinks.length;
-    if (j.valid) {
+    broken.textContent = j.brokenLinks.length + j.brokenPruned;
+    older.className = 'val';
+    older.textContent = j.prunedAt
+      ? 'Removed by retention, last on ' + new Date(j.prunedAt).toLocaleDateString()
+      : 'Nothing removed by retention yet';
+    if (j.state === 'intact') {
       dot.className = 'status-dot green';
       status.className = 'val ok';
       status.textContent = 'Intact';
       broken.className = 'val ok';
+    } else if (j.state === 'start-unknown') {
+      dot.className = 'status-dot yellow';
+      status.className = 'val warn';
+      status.textContent = 'Consistent, start unknown';
+      broken.className = 'val ok';
+      older.className = 'val warn';
+      older.textContent = 'Some were removed, by an earlier version\'s clean-up or by someone: Wardyn cannot tell which';
     } else {
       dot.className = 'status-dot red';
       status.className = 'val fail';

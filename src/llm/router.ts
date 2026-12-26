@@ -25,8 +25,9 @@ const PROVIDER_LABELS: Record<string, string> = { openai: "OpenAI", anthropic: "
 
 /** What a chat user is told when their message could not be answered. */
 export function chatErrorReply(err: any): string {
-  if (err && err.noKey) return String(err.message).split("\n")[0];
-  return "Sorry, I couldn't answer that. The Wardyn server log has the details.";
+  const note = err?.userNote ? `\n\n${err.userNote}` : "";
+  if (err && err.noKey) return String(err.message).split("\n")[0] + note;
+  return "Sorry, I couldn't answer that. The Wardyn server log has the details." + note;
 }
 
 /** The plain-words message for a provider with no key in the vault. */

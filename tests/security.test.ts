@@ -542,6 +542,34 @@ async function run() {
     assert.strictEqual((await place({ side: "buy" }, new Error("floatToWire causes rounding"))).out.threw, "floatToWire causes rounding");
   });
 
+  await test("the reply names a stop loss or take profit and its trigger, and says it is waiting", async () => {
+    const { out } = await place({ side: "sell", tp_sl: "sl", trigger_price: 90000, price: undefined });
+    assert.deepStrictEqual(
+      [out.ok, out.status, out.type, out.triggerPrice, out.worstPrice, out.requestedSize, out.orderId, out.price],
+      [true, "waiting_for_trigger", "stop_loss", 90000, 81000, 0.01, 1, undefined]);
+    assert.match(out.note, /Nothing is traded until the price reaches 90000/);
+    assert.strictEqual((await place({ side: "sell", tp_sl: "tp", trigger_price: 120000, price: undefined })).out.type, "take_profit");
+    const limit = (await place({ side: "buy" })).out;
+    assert.deepStrictEqual([limit.status, limit.type, limit.price, limit.requestedSize], ["resting", "limit", 99000, 0.01]);
+  });
+
+  await test("a partly filled order is called partly filled, with both sizes", async () => {
+    const filled = (totalSz?: string) => ({ status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 7, totalSz, avgPx: "100010" } }] } } });
+    const market = (r: any, more = {}) => place({ side: "buy", size: 1, order_type: "market", price: undefined, ...more }, r);
+    const part = (await market(filled("0.3"))).out;
+    assert.deepStrictEqual([part.ok, part.status, part.type, part.requestedSize, part.filledSize, part.unfilledSize, part.avgPrice],
+      [true, "partially_filled", "market", 1, "0.3", 0.7, "100010"]);
+    assert.match(part.note, /The rest was cancelled/);
+    const rest = (await place({ side: "buy", size: 1 }, filled("0.3"))).out;
+    assert.strictEqual(rest.status, "partially_filled");
+    assert.match(rest.note, /open_orders shows whether the rest is still waiting/);
+    for (const size of [1, "1.0"]) {
+      const whole = (await market(filled("1.0"), { size })).out;
+      assert.deepStrictEqual([whole.status, whole.filledSize, whole.unfilledSize, whole.note], ["filled", "1.0", undefined, undefined]);
+    }
+    assert.match((await market(filled(undefined))).out.note, /did not say how much was filled/);
+  });
+
   await test("a limit order with no usable price sends nothing", async () => {
     for (const price of [undefined, null, 0, "", " ", -5, "abc", NaN, true]) {
       for (const order_type of ["limit", undefined, "LIMIT"]) {

@@ -518,6 +518,92 @@ async function run() {
     }
   }
 
+  section("the browser's way out");
+  {
+    const { startGuardedProxy, safeLookup, refusedHost } = await import("../src/security/ssrfGuard.js");
+    const seen: string[] = [];
+    const site = http.createServer((q, r) => {
+      seen.push(`${q.method} ${q.headers.host} ${q.url}`);
+      if (q.url === "/r") { r.writeHead(302, { location: `http://127.0.0.1:${port}/secret` }); return r.end(); }
+      let b = ""; q.on("data", d => b += d); q.on("end", () => { r.setHeader("set-cookie", ["a=1", "b=2"]); r.end(`page ${b}`); });
+    });
+    await new Promise<void>(ok => site.listen(0, "127.0.0.1", () => ok()));
+    const port = (site.address() as any).port;
+    const names: Record<string, [string[], string[]]> = {
+      "six.test": [[], ["::1"]], "mapped.test": [[], ["::ffff:192.168.1.1"]], "lan.test": [["10.1.2.3"], []],
+    };
+    const checked: any = safeLookup({ resolve4: async h => names[h]?.[0] ?? [], resolve6: async h => names[h]?.[1] ?? [] });
+    // public.test stands in for a public site; every other name goes through the real check.
+    const lookup: any = (h: string, o: any, cb: any) => h !== "public.test" ? checked(h, o, cb)
+      : o.all ? cb(null, [{ address: "127.0.0.1", family: 4 }]) : cb(null, "127.0.0.1", 4);
+    const refused: string[] = [];
+    const proxy = await startGuardedProxy({ lookup, onRefused: h => refused.push(h) });
+    const at = new URL(proxy.url);
+    const get = (url: string, method = "GET", body = "") => new Promise<{ status: number; headers: any; body: string }>((ok, no) => {
+      const q = http.request({ host: at.hostname, port: at.port, path: url, method, headers: { host: new URL(url, "http://x").host } }, (r) => {
+        let b = ""; r.on("data", d => b += d); r.on("end", () => ok({ status: r.statusCode!, headers: r.headers, body: b }));
+      });
+      q.on("error", no); q.end(body);
+    });
+    const tunnel = (target: string) => new Promise<string>((ok, no) => {
+      const q = http.request({ host: at.hostname, port: at.port, method: "CONNECT", path: target });
+      q.on("connect", (r, s) => {
+        if (r.statusCode !== 200) { s.destroy(); return ok(String(r.statusCode)); }
+        let b = ""; s.on("data", d => b += d); s.on("close", () => ok(b.split("\r\n")[0])); s.on("error", no);
+        s.write("GET /t HTTP/1.1\r\nHost: public.test\r\nConnection: close\r\n\r\n");
+      });
+      q.on("error", no); q.end();
+    });
+
+    try {
+      await test("a public page is passed through whole: body, cookies, a posted form and a tunnel", async () => {
+        const page = await get(`http://public.test:${port}/a?b=1`);
+        assert.deepStrictEqual([page.status, page.body, page.headers["set-cookie"]], [200, "page ", ["a=1", "b=2"]]);
+        assert.strictEqual((await get(`http://public.test:${port}/p`, "POST", "x=1")).body, "page x=1");
+        assert.strictEqual(await tunnel(`public.test:${port}`), "HTTP/1.1 200 OK");
+        assert.deepStrictEqual(refused, []);
+      });
+
+      await test("the browser's next request after a redirect to a private address is refused", async () => {
+        const r = await get(`http://public.test:${port}/r`);
+        assert.strictEqual(r.status, 302, "the browser gets the redirect and asks for its target itself");
+        seen.length = 0;
+        const next = await get(r.headers.location);
+        assert.strictEqual(next.status, 403);
+        assert.match(next.body, /Blocked by Wardyn: 127\.0\.0\.1 was not opened/);
+        assert.deepStrictEqual(seen, [], "nothing reached the private address");
+      });
+
+      await test("private and metadata addresses and names are refused in every spelling, as a page and as a tunnel", async () => {
+        seen.length = 0;
+        for (const host of ["127.0.0.1", "127.1", "0x7f000001", "0.0.0.0", "10.0.0.1", "100.100.100.200", "169.254.169.254", "metadata.google.internal",
+          "localhost", "a.localhost", "[::1]", "[::ffff:127.0.0.1]", "[fd00::1]", "six.test", "mapped.test", "lan.test", "nowhere.test"]) {
+          refused.length = 0;
+          assert.strictEqual((await get(`http://${host}:${port}/`)).status, 403, host);
+          assert.strictEqual(await tunnel(`${host}:${port}`), "403", `${host} tunnel`);
+          assert.strictEqual(refused.length, 2, host);
+        }
+        assert.deepStrictEqual(seen, []);
+        assert.strictEqual(refusedHost("93.184.216.34"), null);
+        assert.strictEqual(refusedHost("example.com"), null);
+      });
+
+      await test("anything that is not a proxy request is refused", async () => {
+        assert.strictEqual((await get("/secret")).status, 400);
+        assert.strictEqual((await get("ftp://public.test/x")).status, 400);
+        assert.strictEqual(await tunnel("public.test"), "400");
+      });
+
+      await test("the browser skill starts Chromium with that proxy and opens every page through its check", async () => {
+        const source = fs.readFileSync(path.join(process.cwd(), "skills", "browser_skill", "index.ts"), "utf8");
+        assert.match(source, /proxy: \{ server: proxy\.url \}/);
+        assert.strictEqual(source.match(/\.goto\(/g)!.length, 1, "every page is opened through openUrl");
+      });
+    } finally {
+      proxy.close(); site.closeAllConnections(); site.close();
+    }
+  }
+
   section("Discord bot pairing");
   {
     const { routeDiscordMessage } = await import("../src/channels/discord.js");
@@ -548,6 +634,14 @@ async function run() {
       assert.deepStrictEqual([r.outcome, r.asked, r.replies], ["answered", 1, ["the agent's answer"]]);
       const other = await go({ channelId: "server-channel-9", isDM: false, mentioned: true });
       assert.deepStrictEqual([other.outcome, other.asked], ["pairing", 0]);
+    });
+
+    await test("each Discord channel has its own chat, not the web chat's", async () => {
+      const ids: string[] = [];
+      await routeDiscordMessage({ ...base }, async () => {}, async (_m, sessionId) => { ids.push(sessionId); return ""; });
+      assert.deepStrictEqual(ids, ["discord:dm-123"]);
+      const bot = fs.readFileSync(path.join(process.cwd(), "src", "channels", "discord.ts"), "utf8");
+      assert.doesNotMatch(bot, /sessionId: "default"/);
     });
 
     await test("bots, unmentioned server messages and empty text are ignored", async () => {

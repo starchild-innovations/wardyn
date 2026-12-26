@@ -298,6 +298,58 @@ export function triggerLimitPrice(triggerPx: number, isBuy: boolean, szDecimals:
   return px;
 }
 
+/**
+ * The reply for an order the exchange accepted. It names the kind of order (a
+ * stop loss is not a "limit" order), its trigger, and both the size asked for
+ * and the size filled, so part of an order is never reported as all of it.
+ */
+function orderReply(status: any, o: {
+  symbol: string; side: "buy" | "sell"; size: unknown; limitPx: number; tif: string;
+  isMarket: boolean; isSpot: boolean; trigger: { triggerPx: number; tpsl: "tp" | "sl" } | null;
+}): string {
+  const { trigger } = o;
+  const about = {
+    symbol: o.symbol,
+    side: o.side,
+    type: trigger ? (trigger.tpsl === "sl" ? "stop_loss" : "take_profit") : o.isMarket ? "market" : "limit",
+    market: o.isSpot ? "spot" : "perp",
+    requestedSize: o.size,
+    ...(trigger ? { triggerPrice: trigger.triggerPx, worstPrice: o.limitPx } : o.isMarket ? {} : { price: o.limitPx }),
+  };
+
+  if (status.filled) {
+    const asked = Number(o.size);
+    const filled = Number(status.filled.totalSz ?? NaN);
+    const reply = { orderId: status.filled.oid, ...about, filledSize: status.filled.totalSz ?? null, avgPrice: status.filled.avgPx };
+    if (!Number.isFinite(filled)) {
+      return JSON.stringify({ ok: true, status: "filled", ...reply, note: "The exchange did not say how much was filled. Check positions." });
+    }
+    if (filled < asked * (1 - 1e-9)) {
+      return JSON.stringify({
+        ok: true, status: "partially_filled", ...reply, unfilledSize: r(asked - filled, 8),
+        note: o.tif === "Ioc" && !trigger
+          ? "Only part of the order was filled. The rest was cancelled: this kind of order does not wait."
+          : "Only part of the order has been filled so far. open_orders shows whether the rest is still waiting.",
+      });
+    }
+    return JSON.stringify({ ok: true, status: "filled", ...reply });
+  }
+
+  if (status.resting) {
+    return JSON.stringify({
+      ok: true,
+      status: trigger ? "waiting_for_trigger" : "resting",
+      orderId: status.resting.oid,
+      ...about,
+      note: trigger
+        ? `Nothing is traded until the price reaches ${trigger.triggerPx}. Then it trades at the market price, but not past ${o.limitPx}.`
+        : "The order is open. This reply does not say whether part of it has already been filled; open_orders does.",
+    });
+  }
+
+  return JSON.stringify({ ok: true, status, ...about });
+}
+
 /** Test hook: use a stand-in SDK instead of connecting to the exchange. */
 export function __setSdkForTests(fake: any, address = ""): void {
   sdk = fake;
@@ -389,35 +441,7 @@ async function handlePlaceOrder(args: any): Promise<string> {
   const status = orderResult?.response?.data?.statuses?.[0];
   if (!status) return JSON.stringify({ ok: false, error: NOT_UNDERSTOOD, raw: orderResult ?? null });
 
-  if (status.filled) {
-    return JSON.stringify({
-      ok: true,
-      status: "filled",
-      orderId: status.filled.oid,
-      filledSize: status.filled.totalSz,
-      avgPrice: status.filled.avgPx,
-      symbol,
-      side,
-      type: isMarket ? "market" : "limit",
-      market: isSpot ? "spot" : "perp",
-    });
-  }
-
-  if (status.resting) {
-    return JSON.stringify({
-      ok: true,
-      status: "resting",
-      orderId: status.resting.oid,
-      symbol,
-      side,
-      price: limitPx,
-      size: args.size,
-      type: "limit",
-      market: isSpot ? "spot" : "perp",
-    });
-  }
-
-  return JSON.stringify({ ok: true, status, symbol });
+  return orderReply(status, { symbol, side, size: args.size, limitPx, tif, isMarket, isSpot, trigger });
 }
 
 async function handleCancelOrder(args: any): Promise<string> {

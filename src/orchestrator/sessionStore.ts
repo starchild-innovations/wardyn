@@ -26,39 +26,87 @@ export interface Session {
   updatedAt: number;
   strategistMode: boolean;
   thinkingLevel: ThinkingLevel;
+  /** The stored chat cannot be read (KEY_PASSPHRASE changed, or the row is damaged). */
+  unreadable?: boolean;
+}
+
+/** Marks the id of a chat that was set aside because it could not be read. */
+const SET_ASIDE = "~locked-";
+
+/** What the user is told when their earlier messages cannot be read. */
+export const UNREADABLE_CHAT_NOTICE =
+  "[The earlier messages in this chat cannot be read. They were stored under a different KEY_PASSPHRASE, or are damaged. " +
+  "Nothing was overwritten: they are kept apart, and this chat starts again from here. To get them back, set the old " +
+  "KEY_PASSPHRASE again and restart, within 7 days of their last message.]";
+
+/** The stored text of a chat, or null when it cannot be read. */
+function readStored(row: any): { messages: SessionMessage[]; summary: string } | null {
+  try {
+    const messages = JSON.parse(decryptPayload(row.messages));
+    if (!Array.isArray(messages)) return null;
+    return { messages, summary: row.summary ? decryptPayload(row.summary) : "" };
+  } catch {
+    return null;
+  }
+}
+
+/** Keep a chat that cannot be read under an id of its own, so nothing is written over it. */
+function setAside(sessionId: string): void {
+  const db = getDb();
+  const taken = db.prepare("SELECT 1 FROM sessions WHERE id = ?");
+  const base = `${sessionId}${SET_ASIDE}${Date.now()}`;
+  let id = base;
+  for (let n = 2; taken.get(id); n++) id = `${base}-${n}`;
+  db.prepare("UPDATE sessions SET id = ? WHERE id = ?").run(id, sessionId);
+}
+
+/** The newest chat set aside for this id that can be read again, now that its passphrase is back. */
+function findReadableAside(sessionId: string): any {
+  const prefix = sessionId + SET_ASIDE;
+  const rows = getDb()
+    .prepare("SELECT * FROM sessions WHERE substr(id, 1, ?) = ? ORDER BY updated_at DESC")
+    .all(prefix.length, prefix) as any[];
+  return rows.find(r => readStored(r) !== null) ?? null;
 }
 
 export function loadSession(sessionId: string): Session | null {
   const db = getDb();
-  const row = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as any;
+  let row = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId) as any;
+  let stored = row ? readStored(row) : null;
+  if (!stored) {
+    // The old passphrase is back: the chat set aside under it takes its place
+    // again, and the one that cannot be read now is set aside instead.
+    const back = findReadableAside(sessionId);
+    if (back) {
+      db.transaction(() => {
+        if (row) setAside(sessionId);
+        db.prepare("UPDATE sessions SET id = ? WHERE id = ?").run(sessionId, back.id);
+      })();
+      row = { ...back, id: sessionId };
+      stored = readStored(row);
+    }
+  }
   if (!row) return null;
-  let messages: SessionMessage[] = [];
-  let summary = row.summary ?? "";
-  try {
-    messages = JSON.parse(decryptPayload(row.messages));
-  } catch {
-    messages = [];
-  }
-  try {
-    if (summary) summary = decryptPayload(summary);
-  } catch {
-    summary = "";
-  }
   return {
     id: row.id,
     userId: row.user_id,
-    summary,
-    messages,
+    summary: stored?.summary ?? "",
+    messages: stored?.messages ?? [],
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     strategistMode: !!row.strategist_mode,
     thinkingLevel: (row.thinking_level as ThinkingLevel) || "medium",
+    ...(stored ? {} : { unreadable: true }),
   };
 }
 
 export function saveSession(session: Session): void {
   session.updatedAt = Date.now();
   const db = getDb();
+  // Never write over a chat that cannot be read: its passphrase may come back.
+  const current = db.prepare("SELECT messages, summary FROM sessions WHERE id = ?").get(session.id) as any;
+  if (current && !readStored(current)) setAside(session.id);
+  delete session.unreadable;
   db.prepare(`
     INSERT INTO sessions (id, user_id, summary, messages, created_at, updated_at, strategist_mode, thinking_level)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -98,7 +146,9 @@ export function setThinkingLevel(sessionId: string, level: ThinkingLevel): Sessi
   const s = loadSession(sessionId);
   if (!s) return null;
   s.thinkingLevel = level;
-  saveSession(s);
+  // Only the setting changes: a chat that cannot be read stays where it is.
+  if (s.unreadable) getDb().prepare("UPDATE sessions SET thinking_level = ? WHERE id = ?").run(level, sessionId);
+  else saveSession(s);
   return s;
 }
 

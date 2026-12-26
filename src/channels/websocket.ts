@@ -205,7 +205,7 @@ export function attachWebSocket(
       return;
     }
 
-    // Use a consistent default session so all channels share history
+    // Web chats share the "default" session unless the page names another one
     let sessionId = connUrl.searchParams.get("sessionId") || "default";
     const userId = "default";
 

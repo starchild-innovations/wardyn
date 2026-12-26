@@ -20,7 +20,7 @@ cp .env.example .env   # Windows: copy .env.example .env
 npm run start
 ```
 
-Set `API_TOKEN`, `KEY_PASSPHRASE` and `COOKIE_SECRET` in `.env` to long random values (`openssl rand -hex 32` prints one; on Windows, where `openssl` is usually missing, use `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Keep `KEY_PASSPHRASE` safe: it encrypts your stored API keys, so changing it later locks them.
+Set `API_TOKEN`, `KEY_PASSPHRASE` and `COOKIE_SECRET` in `.env` to long random values (`openssl rand -hex 32` prints one; on Windows, where `openssl` is usually missing, use `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Keep `KEY_PASSPHRASE` safe: it encrypts your stored API keys and your chats, so changing it later locks both (see [Incident response](#incident-response)).
 
 `npm ci` ends with a count of known vulnerabilities. They are in development-only packages: Electron and the tools that package the desktop app, plus the script runner used for tests. To see only the packages the gateway runs on, use `npm audit --omit=dev`; new advisories appear over time, so check it yourself rather than relying on this README.
 
@@ -44,7 +44,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `HYPERLIQUID_ALLOW_AUTONOMOUS` | no | off | Set to `true` to let scheduled jobs trade. |
 | `HYPERLIQUID_CONFIRM_TRADES` | no | on | Despite the name, there is no per-trade confirmation: this switch turns on the trading gate, which blocks scheduled-job trades. Set to `false` to remove that block too. Not recommended. |
 | `API_TOKEN` | **yes** | — | At least 24 characters; used for both header auth and login. Wardyn refuses to start without it. |
-| `KEY_PASSPHRASE` | **yes** | — | Decrypts the provider/key vault. |
+| `KEY_PASSPHRASE` | **yes** | — | Encrypts the key vault and the stored chats. Changing it locks both: read **Incident response** first. |
 | `COOKIE_SECRET` | **yes** | — | Signs browser session cookies. Startup and `npm run doctor` warn when it is shorter than 24 characters. |
 | `DATA_DIR` | no | the folder Wardyn is started from | Where the database, logs and other state go. See **Filesystem layout** below. |
 | `AGENT_MAX_ITERATIONS` | no | `150` | Most model-and-tool steps one request may take before Wardyn stops it. |
@@ -70,7 +70,7 @@ Then add your model provider's key on the **Setup** page (`/ui/setup.html`), usi
 | `LOG_LEVEL` | no | `info` | One of `debug`/`info`/`warn`/`error`. |
 | `LOG_FORMAT` | no | `json` | `json` (one record per line, shipper-friendly) or `pretty` (color-tagged human terminal output). |
 | `LOG_SERVICE` | no | `wardyn` | `service` field stamped on every JSON record — disambiguates multi-process deployments in Loki/Datadog/etc. |
-| `AUDIT_RETENTION_DAYS` | no | `90` | Audit events older than this are pruned every 6h. Hash-chain head is re-seeded from the newest survivor. |
+| `AUDIT_RETENTION_DAYS` | no | `90` | Audit events older than this are pruned every 6h. The hash of the last pruned event is kept, so the rest still verifies. |
 | `CANVAS_RETENTION_DAYS` | no | `7` | Canvas items older than this are pruned every 6h. |
 | `CANVAS_MAX_ITEMS` | no | `5000` | Hard cap on total canvas rows after age prune. |
 | `LLM_DAILY_BUDGET_USD` | no | — | If set, LLM calls are refused once the last 24h of `llm_usage` rows exceed this budget. |
@@ -120,6 +120,9 @@ The bundled Hyperliquid skill trades on the **live** exchange. With a wallet key
 with no separate confirmation step. A stop loss or take profit that gives no price of its own may
 fill up to 10% past its trigger price. Scheduled jobs (heartbeat and cron) cannot trade unless you
 set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want trading.
+
+"You" here means anyone who can write to Wardyn. In a Discord channel, or a Telegram or WhatsApp
+group, that you have approved, everyone who can write there can place orders (see [Pairing](#pairing)).
 
 ## Important: code execution
 
@@ -224,7 +227,8 @@ These steps are for a Linux server. On Windows or macOS, run Wardyn with Node as
 The container runs as uid 1001, so make the mounted folders writable for it first:
 
 ```bash
-sudo mkdir -p /srv/wardyn/data /srv/wardyn/config /srv/wardyn/memory && sudo chown -R 1001:1001 /srv/wardyn
+sudo mkdir -p /srv/wardyn/data /srv/wardyn/config /srv/wardyn/memory /srv/wardyn/backups /srv/wardyn/hub
+sudo chown -R 1001:1001 /srv/wardyn
 docker build -t wardyn -f docker/sandbox.dockerfile .
 docker run -d --name wardyn \
   -e API_TOKEN=... -e KEY_PASSPHRASE=... -e COOKIE_SECRET=... -e NODE_ENV=production \
@@ -233,8 +237,16 @@ docker run -d --name wardyn \
   -v /srv/wardyn/data:/app/data \
   -v /srv/wardyn/config:/app/config \
   -v /srv/wardyn/memory:/app/memory \
+  -v /srv/wardyn/backups:/app/backups \
+  -v /srv/wardyn/hub:/app/hub \
   wardyn
 ```
+
+The mounted folders keep the chats and audit log (`data`), the keys, settings, reminders and cron jobs
+(`config`), the memory notes, the backups made on the Setup page, and the skill packages exported on the
+Hub page. Everything else is lost when you replace the container, for example to update Wardyn: `logs/`,
+`uploads/`, `output/`, and the skills you built or imported. Export those skills on the Hub page first
+(`/ui/hub.html`), then import and approve them again in the new container.
 
 The image holds the example persona, not your own `MEMORY.md` or `SOUL.md`. The memory notes start
 empty; add them on the Setup page.
@@ -249,7 +261,15 @@ stop Wardyn before restoring.
 
 ## Incident response
 
-- Rotate `API_TOKEN`, `COOKIE_SECRET`, `KEY_PASSPHRASE` → restart.
+- Rotate `API_TOKEN` and `COOKIE_SECRET` → restart.
+- Replace the provider keys and channel tokens with new ones where they were issued, then save the new
+  ones on the Setup page. This is what helps if someone may have copied the vault or its passphrase.
+- **Changing `KEY_PASSPHRASE` locks everything stored under the old one**: the key vault
+  (`config/providers.enc`: provider keys, channel tokens, Skill Secrets, the signing key) and all chats.
+  Wardyn has no command to re-encrypt them. Nothing is written over. A chat that cannot be read is kept
+  apart when you go on in it, and comes back when the old passphrase is set again, as long as that is
+  within 7 days of its last message. The vault takes no new keys until you move `providers.enc` away and enter
+  the keys again. Make a backup first, and keep the old passphrase with it.
 - Review `audit_events` table + `/api/security/events` for suspicious tool
   execution. The table uses a hash-chain; verify via `/api/security/verify-chain`.
 - Metrics: `GET /api/metrics` (admin) surfaces request counts, latency p50/p95/p99,
@@ -364,9 +384,11 @@ Features that matter for single-operator production use:
   pruned. Protect that folder yourself (disk encryption covers it) and clear
   it when you no longer need the logs.
 - **Retention** — `AUDIT_RETENTION_DAYS` and `CANVAS_RETENTION_DAYS` +
-  `CANVAS_MAX_ITEMS` run on a 6-hour interval. The audit log's hash-chain
-  head is re-seeded from the newest surviving row so future events chain
-  continuously.
+  `CANVAS_MAX_ITEMS` run on a 6-hour interval. The hash of the last audit
+  event removed is stored, so the events that are left still verify. **Chats
+  are deleted too:** a chat with no new message for 7 days is removed, and
+  only the 200 most recently used are kept. This is checked every hour and
+  has no setting; copy out what you want to keep.
 - **Loop guard persistence** — per-session circuit-breaker state survives
   process restarts via the `loop_guard_state` table; stale rows (> 7 days)
   are dropped automatically.
@@ -379,12 +401,15 @@ Features that matter for single-operator production use:
   with no row in the table is counted at the highest rate listed for that
   provider, so the budget stops early instead of never; Ollama calls are not
   counted.
-- **SSRF checks** — web fetch and hub imports from a URL refuse private,
-  local and cloud-metadata addresses, look the host name up before
-  connecting, and check every redirect. A hub import also checks the address
-  it connects to, so a name that changes its address in between (DNS
-  rebinding) is refused. Web fetch does not check it again at connect time,
-  so there that is not stopped.
+- **SSRF checks** — web fetch, the browser skill and hub imports from a URL
+  refuse private, local and cloud-metadata addresses, look the host name up,
+  and check every redirect. A hub import and the browser check the address
+  they connect to, so a name that changes its address in between (DNS
+  rebinding) is refused. The browser reaches the network only through a small
+  proxy inside Wardyn that does this check, so frames, scripts and WebSockets
+  are covered too, and a proxy set on the computer is not used. Web fetch
+  checks before connecting only, so there a changed address is not stopped,
+  and neither is a name that leads to a private IPv6 address.
 - **Skill approval** — a skill that is built or imported waits on the
   Approvals page, which shows every file it would install. Builds are
   checked in a folder under `sandbox/`; nothing is written to `skills/`
@@ -442,6 +467,14 @@ npm run pair -- list                       # waiting chats and their codes
 npm run pair -- revoke <channel> <id>      # stop answering a chat
 ```
 
+**You approve a chat, not a person.** Everyone who can write in an approved Discord channel, or an
+approved Telegram or WhatsApp group, can use Wardyn there: every skill that is on, including trading if a
+wallet key is set. Approve a channel only if you would let everyone in it do that. Slack is the
+exception: each person in a channel is approved separately.
+
+Each of these chats has its own history. Up to v0.1.16 the Discord bot shared one history with the web
+chat; what was said there stays in the web chat's history.
+
 ## Channels — caveats
 
 ### WhatsApp (`WHATSAPP_ENABLED=1`)
@@ -493,8 +526,14 @@ path so both points are correctly separated for installed builds.
 ### Audit chain
 
 The audit log is a SHA-256 hash chain (`prev_hash` → `hash`), so an edited
-row, or a row removed from the middle, is detectable via
-`GET /api/security/verify-chain`. Removing the newest rows is not detected:
+row, or a row removed from the start or the middle, is detectable via
+`GET /api/security/verify-chain`. Its `state` is `intact`, `tampered` or
+`start-unknown`. When old events are pruned, the hash of the last one is
+stored and the chain is checked from there. Wardyn v0.1.16 and earlier did not
+store it: a log they pruned shows `start-unknown` (what is left is consistent,
+but nothing says who removed the older events) until the next pruning.
+Someone who can write to the database could rebuild the whole chain, and
+removing the newest rows is not detected:
 the chain that is left still checks out. If you need to prove nothing was
 dropped from the end, keep exported copies (`GET /api/security/export`)
 somewhere else. If the

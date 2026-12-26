@@ -1274,6 +1274,9 @@ function gracefulShutdown(sig: string) {
   log.info("shutdown.start", { signal: sig });
   const timer = setTimeout(() => {
     log.warn("shutdown.force");
+    // An open chat tab keeps the server from closing in time. Close the
+    // database anyway, so its last writes are in the main file.
+    try { closeDb(); } catch {}
     process.exit(1);
   }, 10_000);
   timer.unref();

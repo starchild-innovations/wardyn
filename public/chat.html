@@ -310,6 +310,11 @@ async function restoreHistory(sessionId) {
     const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId), { headers });
     if (!res.ok) return;
     const session = await res.json();
+    if (session.unreadable) {
+      addMsg('The earlier messages in this chat cannot be read: they were stored under a different KEY_PASSPHRASE, or are damaged. They are not overwritten. If you go on here, they are kept apart; set the old passphrase again and restart within 7 days of their last message to get them back.', 'system');
+      historyRestored = true;
+      return;
+    }
     if (!session.messages || session.messages.length === 0) return;
 
     // Show summary if present

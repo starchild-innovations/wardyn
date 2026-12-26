@@ -85,6 +85,16 @@ function migrate(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_audit_tool ON audit_events(tool_name);
     CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_events(session_id);
 
+    -- Where the audit chain starts (one row): the hash of the last pruned
+    -- event, or GENESIS while nothing has been pruned.
+    CREATE TABLE IF NOT EXISTS audit_anchor (
+      id         INTEGER PRIMARY KEY CHECK(id = 1),
+      hash       TEXT NOT NULL,
+      known      INTEGER NOT NULL,            -- 0: rows before the first one are missing and nothing says why
+      broken     INTEGER NOT NULL DEFAULT 0,  -- broken links found in rows that have since been pruned
+      pruned_at  INTEGER
+    );
+
     -- ─────────── Quota Tracking ───────────
     CREATE TABLE IF NOT EXISTS quota_events (
       id        INTEGER PRIMARY KEY AUTOINCREMENT,

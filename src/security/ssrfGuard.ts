@@ -225,6 +225,113 @@ export function safeLookup(resolver: Resolver = dns): LookupFunction {
   }) as LookupFunction;
 }
 
+/** Looks names up through the operating system, hosts file included, as a browser would. */
+export const systemResolver: Resolver = {
+  resolve4: async (host) => (await dns.lookup(host, { all: true, family: 4 })).map(a => a.address),
+  resolve6: async (host) => (await dns.lookup(host, { all: true, family: 6 })).map(a => a.address),
+};
+
+/** Why an address written in a URL is refused, or null. Names are checked when they are looked up. */
+export function refusedHost(hostname: string): string | null {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (CLOUD_METADATA_HOSTS.includes(host)) return "cloud metadata endpoint";
+  if (host === "localhost" || host.endsWith(".localhost")) return "loopback";
+  return isPrivateIP(host);
+}
+
+const HOP_BY_HOP = /^(connection|keep-alive|proxy-.*|te|trailer|transfer-encoding|upgrade)$/i;
+
+export interface GuardedProxyOptions {
+  /** Called with the host name each time a connection is refused. */
+  onRefused?: (hostname: string) => void;
+  /** Replaced in tests only. */
+  lookup?: LookupFunction;
+}
+
+/**
+ * A small HTTP proxy on 127.0.0.1 that never connects to a private, local or
+ * cloud-metadata address. A browser that is told to use it sends everything
+ * through it: pages, redirects, frames, scripts, images, WebSockets. The name
+ * is looked up here and the connection goes to the address that was checked,
+ * so neither a redirect nor a name that changes its address (DNS rebinding)
+ * gets past it.
+ */
+export async function startGuardedProxy(opts: GuardedProxyOptions = {}): Promise<{ url: string; close: () => void }> {
+  const lookup = opts.lookup ?? safeLookup(systemResolver);
+  const bare = (hostname: string) => hostname.replace(/^\[|\]$/g, "");
+  // safeLookup's own error: no public address was found for the name.
+  const wasRefused = (err: any) => String(err?.message).startsWith("SSRF block:");
+  const refusal = (host: string) =>
+    `Blocked by Wardyn: ${host} was not opened. Private, local and cloud-metadata addresses are refused, and so is a name with no public address.`;
+
+  const server = http.createServer((req, res) => {
+    const answer = (status: number, text: string) => {
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(status, { "content-type": "text/plain; charset=utf-8", connection: "close" });
+      res.end(text);
+    };
+    const refuse = (host: string) => { opts.onRefused?.(bare(host)); answer(403, refusal(host)); };
+
+    let target: URL;
+    try { target = new URL(req.url ?? ""); } catch { return answer(400, "Not a proxy request"); }
+    if (target.protocol !== "http:") return answer(400, "Not a proxy request");
+    if (refusedHost(target.hostname)) return refuse(target.hostname);
+
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !HOP_BY_HOP.test(k)));
+    const up = http.request({
+      host: bare(target.hostname), port: target.port || 80, method: req.method,
+      path: target.pathname + target.search, headers, agent: false, lookup,
+    }, (r) => {
+      const out: string[] = [];
+      for (let i = 0; i < r.rawHeaders.length; i += 2) {
+        if (!HOP_BY_HOP.test(r.rawHeaders[i])) out.push(r.rawHeaders[i], r.rawHeaders[i + 1]);
+      }
+      try { res.writeHead(r.statusCode ?? 502, r.statusMessage, out); } catch { up.destroy(); return answer(502, "Unreadable reply"); }
+      r.on("error", () => res.destroy());
+      r.pipe(res);
+    });
+    up.on("error", (err) => (wasRefused(err) ? refuse(target.hostname) : answer(502, `Could not reach ${target.hostname}`)));
+    res.on("close", () => up.destroy());
+    req.pipe(up);
+  });
+
+  // https and WebSockets: a tunnel to host:port.
+  server.on("connect", (req, client, head) => {
+    client.on("error", () => client.destroy());
+    const m = /^(.+):(\d{1,5})$/.exec(req.url ?? "");
+    const host = m ? bare(m[1]) : "";
+    const port = m ? Number(m[2]) : 0;
+    const stop = (line: string) => client.end(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`);
+    if (!host || port < 1 || port > 65535) return stop("400 Bad Request");
+    if (refusedHost(host)) { opts.onRefused?.(host); return stop("403 Forbidden"); }
+
+    let open = false;
+    const up = net.connect({ host, port, lookup }, () => {
+      open = true;
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) up.write(head);
+      up.pipe(client);
+      client.pipe(up);
+    });
+    up.on("error", (err) => {
+      if (open) { client.destroy(); return; }
+      if (wasRefused(err)) { opts.onRefused?.(host); stop("403 Forbidden"); } else stop("502 Bad Gateway");
+    });
+    up.on("close", () => { if (open) client.destroy(); });
+    client.on("close", () => up.destroy());
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  server.unref(); // it must not keep Wardyn running
+  return {
+    url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+    close: () => { server.close(); server.closeAllConnections(); },
+  };
+}
+
 export interface GuardedGetOptions {
   maxBytes?: number;
   timeoutMs?: number;

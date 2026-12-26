@@ -1087,6 +1087,210 @@ async function run() {
     }
   });
 
+  // ─────── a changed passphrase ───────
+  section("changed KEY_PASSPHRASE");
+
+  const store81 = await import("../src/orchestrator/sessionStore.js");
+  const texts81 = (id: string) => store81.loadSession(id)!.messages.map(m => m.content);
+  const say81 = (id: string, ...lines: string[]) => {
+    const s = store81.getOrCreateSession(id, "u");
+    store81.appendToSession(s, ...lines.map(content => ({ role: "user" as const, content, ts: 1 })));
+    store81.saveSession(s);
+  };
+  const withPass = async (body: (use: (p: string) => void) => unknown) => {
+    const saved = process.env.KEY_PASSPHRASE;
+    try { await body(p => { process.env.KEY_PASSPHRASE = p; }); }
+    finally { if (saved === undefined) delete process.env.KEY_PASSPHRASE; else process.env.KEY_PASSPHRASE = saved; }
+  };
+
+  await test("a chat stored under another passphrase is never overwritten, and comes back with it", () => withPass((use) => {
+    use("old-pass"); say81("r81-a", "old 1", "old 2"); say81("r81-b", "untouched");
+    const stored = (id: string) => (db.prepare("SELECT messages FROM sessions WHERE id = ?").get(id) as any)?.messages;
+    const before = stored("r81-a");
+
+    use("new-pass");
+    const seen = store81.loadSession("r81-a")!;
+    assert.deepStrictEqual([seen.unreadable, seen.messages], [true, []]);
+    // Changing only a setting leaves the stored chat where it is.
+    store81.setThinkingLevel("r81-a", "high");
+    assert.strictEqual(stored("r81-a"), before);
+    say81("r81-a", "new 1"); say81("r81-a", "new 2");
+    assert.deepStrictEqual(texts81("r81-a"), ["new 1", "new 2"]);
+    assert.strictEqual(store81.loadSession("r81-a")!.unreadable, undefined);
+    const kept = db.prepare("SELECT id FROM sessions WHERE messages = ?").all(before) as any[];
+    assert.strictEqual(kept.length, 1, "the old chat is still stored, byte for byte");
+    assert.notStrictEqual(kept[0].id, "r81-a");
+
+    use("old-pass");
+    assert.deepStrictEqual(texts81("r81-a"), ["old 1", "old 2"]);
+    assert.deepStrictEqual(texts81("r81-b"), ["untouched"]);
+    say81("r81-a", "old 3");
+    assert.deepStrictEqual(texts81("r81-a"), ["old 1", "old 2", "old 3"]);
+
+    use("new-pass");
+    assert.deepStrictEqual(texts81("r81-a"), ["new 1", "new 2"], "and the newer chat was kept as well");
+    db.prepare("DELETE FROM sessions WHERE id LIKE 'r81-%'").run();
+  }));
+
+  await test("a damaged chat is kept apart too, and other chats with a similar id are left alone", () => withPass((use) => {
+    use("p"); say81("r81_c", "x"); say81("r81xc", "neighbour");
+    db.prepare("UPDATE sessions SET messages = 'v1:broken' WHERE id = 'r81_c'").run();
+    say81("r81_c", "again");
+    assert.deepStrictEqual(texts81("r81_c"), ["again"]);
+    assert.deepStrictEqual(texts81("r81xc"), ["neighbour"]);
+    assert.strictEqual((db.prepare("SELECT COUNT(*) c FROM sessions WHERE messages = 'v1:broken'").get() as any).c, 1);
+    db.prepare("DELETE FROM sessions WHERE id LIKE 'r81%'").run();
+  }));
+
+  await test("the reply says once that the earlier messages cannot be read, also when the model fails", () => withPass(async (use) => {
+    const { UNREADABLE_CHAT_NOTICE } = store81;
+    const { chatErrorReply } = await import("../src/llm/router.js");
+    use("old-pass"); say81("r81-n", "old"); say81("r81-e", "old");
+    use("new-pass");
+    await withModel(() => ({ content: "hello" }), async () => {
+      const first = await loop79(ask79("hi"), [], "ollama-local", { sessionId: "r81-n" });
+      assert.strictEqual(first.final, `${UNREADABLE_CHAT_NOTICE}\n\nhello`);
+      assert.strictEqual((await loop79(ask79("hi"), [], "ollama-local", { sessionId: "r81-n" })).final, "hello");
+    });
+    const url = process.env.OLLAMA_URL, order = process.env.LLM_FALLBACK_ORDER, provider = process.env.LLM_PROVIDER;
+    Object.assign(process.env, { OLLAMA_URL: "http://127.0.0.1:9", LLM_PROVIDER: "ollama", LLM_FALLBACK_ORDER: "ollama" });
+    const err: any = await loop79(ask79("hi"), [], "ollama-local", { sessionId: "r81-e" }).then(() => null, (e: any) => e);
+    for (const [k, v] of [["OLLAMA_URL", url], ["LLM_FALLBACK_ORDER", order], ["LLM_PROVIDER", provider]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    assert.ok(err, "the model call failed");
+    assert.ok(err.message.includes(UNREADABLE_CHAT_NOTICE), err.message);
+    assert.ok(chatErrorReply(err).endsWith(UNREADABLE_CHAT_NOTICE), "the chat channels say it too");
+    use("old-pass");
+    assert.deepStrictEqual([texts81("r81-n"), texts81("r81-e")], [["old"], ["old"]]);
+    db.prepare("DELETE FROM sessions WHERE id LIKE 'r81-%'").run();
+  }));
+
+  await test("the key vault refuses a new key under another passphrase and stays as it was", async () => {
+    const { storeKey, loadKeys, vaultPath } = await import("../src/security/keyVault.js");
+    rmSync(vaultPath(), { force: true });
+    storeKey("openai", "sk-old", "old-pass");
+    const bytes = readFileSync(vaultPath());
+    assert.throws(() => storeKey("openai", "sk-new", "new-pass"), /Failed to decrypt/);
+    assert.ok(readFileSync(vaultPath()).equals(bytes));
+    assert.strictEqual(loadKeys("old-pass").openai, "sk-old");
+    rmSync(vaultPath(), { force: true });
+  });
+
+  // ─────── restore after a hard stop ───────
+  section("restore after a hard stop");
+
+  await test("restore also moves the -wal and -shm files aside, so newer chats do not come back", async () => {
+    const { spawnSync } = await import("child_process");
+    const { copyFileSync, readdirSync } = await import("fs");
+    const Database = (await import("better-sqlite3")).default;
+    const live = mkdtempSync(path.join(os.tmpdir(), "wardyn-r81-live-"));
+    const data = mkdtempSync(path.join(os.tmpdir(), "wardyn-r81-data-"));
+    const backup = mkdtempSync(path.join(os.tmpdir(), "wardyn-r81-backup-"));
+    try {
+      const w = new Database(path.join(live, "secureclaw.db"));
+      w.pragma("journal_mode = WAL");
+      w.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('before the backup')");
+      w.pragma("wal_checkpoint(TRUNCATE)");
+      copyFileSync(path.join(live, "secureclaw.db"), path.join(backup, "secureclaw.db"));
+      writeFileSync(path.join(backup, "BACKUP.json"), JSON.stringify({ createdAt: "2026-12-26" }));
+      w.exec("INSERT INTO t VALUES ('after the backup')");
+      // The files as a killed server leaves them: the last writes are only in -wal.
+      for (const ext of ["", "-wal", "-shm"]) copyFileSync(path.join(live, "secureclaw.db" + ext), path.join(data, "secureclaw.db" + ext));
+      w.close();
+      const read = (f: string) => { const d = new Database(f); try { return d.prepare("SELECT v FROM t").all().map((r: any) => r.v); } finally { d.close(); } };
+
+      const r = spawnSync(process.execPath, ["--import", "tsx", "scripts/restore.ts", "--from", backup],
+        { encoding: "utf8", env: { ...process.env, DATA_DIR: data, PORT: "9" } });
+      assert.strictEqual(r.status, 0, r.stderr + r.stdout);
+      assert.match(r.stdout, /Restore complete/);
+      assert.deepStrictEqual(readdirSync(data).filter(f => /^secureclaw\.db(-wal|-shm)?$/.test(f)), ["secureclaw.db"]);
+      assert.deepStrictEqual(read(path.join(data, "secureclaw.db")), ["before the backup"]);
+      // What was there before is still complete, under its new name.
+      const aside = readdirSync(data).find(f => /pre-restore-\d+$/.test(f))!;
+      assert.deepStrictEqual(read(path.join(data, aside)), ["before the backup", "after the backup"]);
+    } finally {
+      for (const d of [live, data, backup]) rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  // ─────── audit chain after pruning ───────
+  section("audit chain after pruning");
+
+  const log81 = audit.auditLogger;
+  /** Events the logger itself writes, `days` old. */
+  const old81 = (days: number, ...names: string[]) => {
+    const now = Date.now; const at = now() - days * 86_400_000;
+    Date.now = () => at;
+    try { for (const n of names) log81.logBlock("synth", n, "test", "s", 0); } finally { Date.now = now; }
+  };
+  const state81 = () => { const v = log81.verifyChain(); return [v.state, v.valid, v.totalChecked]; };
+  const fresh81 = () => { log81.clearLog(); old81(100, "a", "b", "c"); old81(5, "d", "e", "f"); };
+
+  await test("a healthy log still verifies after pruning, also when everything was pruned", () => {
+    fresh81();
+    assert.deepStrictEqual(state81(), ["intact", true, 6]);
+    assert.strictEqual(log81.pruneOlderThan(90), 3);
+    assert.deepStrictEqual(state81(), ["intact", true, 3]);
+    assert.ok(log81.verifyChain().prunedAt);
+    old81(1, "g");
+    assert.deepStrictEqual(state81(), ["intact", true, 4]);
+    assert.strictEqual(log81.pruneOlderThan(0.5), 4);
+    assert.deepStrictEqual(state81(), ["intact", true, 0]);
+    log81.logBlock("synth", "h", "test", "s", 0);
+    // A newly started server continues the same chain.
+    const again = new (log81.constructor as any)();
+    again.logBlock("synth", "i", "test", "s", 0);
+    assert.deepStrictEqual(state81(), ["intact", true, 2]);
+  });
+
+  await test("removing the oldest or a middle event, or editing one, still shows as tampered", () => {
+    const changes: Array<[string, string]> = [
+      ["oldest", "DELETE FROM audit_events WHERE blocked_command = 'd'"],
+      ["middle", "DELETE FROM audit_events WHERE blocked_command = 'e'"],
+      ["edited", "UPDATE audit_events SET session_id = 'someone else' WHERE blocked_command = 'f'"],
+    ];
+    for (const prune of [true, false]) {
+      for (const [name, sql] of changes) {
+        fresh81();
+        if (prune) log81.pruneOlderThan(90);
+        db.prepare(sql).run();
+        assert.deepStrictEqual(state81().slice(0, 2), ["tampered", false], `${name}, pruned: ${prune}`);
+      }
+    }
+    // The very first events of a log that was never pruned.
+    fresh81(); db.prepare("DELETE FROM audit_events WHERE blocked_command IN ('a', 'b')").run();
+    assert.strictEqual(state81()[0], "tampered");
+    // A later clean-up does not hide it.
+    log81.pruneOlderThan(90);
+    assert.deepStrictEqual(state81().slice(0, 2), ["tampered", false]);
+    assert.strictEqual(log81.verifyChain().brokenPruned, 1);
+  });
+
+  await test("a log an older version pruned is shown as 'start unknown', never as intact", () => {
+    fresh81();
+    db.prepare("DELETE FROM audit_events WHERE blocked_command IN ('a', 'b')").run();
+    db.prepare("DELETE FROM audit_anchor").run(); // v0.1.16 and earlier stored nothing
+    assert.deepStrictEqual(state81(), ["start-unknown", false, 4]);
+    assert.deepStrictEqual(log81.verifyChain().brokenLinks, []);
+    // From here on the start is on record: another removal is noticed.
+    db.prepare("DELETE FROM audit_events WHERE blocked_command = 'c'").run();
+    assert.strictEqual(state81()[0], "tampered");
+    // Without one, the next clean-up settles it.
+    fresh81();
+    db.prepare("DELETE FROM audit_events WHERE blocked_command IN ('a', 'b')").run();
+    db.prepare("DELETE FROM audit_anchor").run();
+    log81.pruneOlderThan(90);
+    assert.deepStrictEqual(state81(), ["intact", true, 3]);
+    log81.clearLog();
+  });
+
+  await test("the Security page claims no session signing, and the Setup page offers no model OpenAI has announced it will shut down in January 2027", () => {
+    const page = readFileSync(path.join(process.cwd(), "public", "security.html"), "utf8");
+    assert.doesNotMatch(page, /Session Integrity|HMAC Signing|Auto Backup/);
+    assert.doesNotMatch(readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8"), /gpt-4o|gpt-4\.1/);
+  });
+
   // ─────── summary ───────
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {

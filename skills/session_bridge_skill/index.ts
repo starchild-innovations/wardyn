@@ -27,6 +27,9 @@ export const parameters = {
   required: ["action"],
 };
 
+const unreadable = (id: string): string =>
+  `the stored messages of session ${id} cannot be read (KEY_PASSPHRASE was changed, or they are damaged)`;
+
 function callerSessionId(args: any): string {
   return (args._sessionId as string) || "default";
 }
@@ -47,6 +50,7 @@ export async function execute(args: any): Promise<string> {
             userId: s.userId,
             updatedAt: s.updatedAt,
             messageCount: s.messages.length,
+            ...(s.unreadable ? { unreadable: true } : {}),
             strategistMode: s.strategistMode,
             thinkingLevel: s.thinkingLevel,
             summary: s.summary ? s.summary.slice(0, 140) : "",
@@ -60,6 +64,7 @@ export async function execute(args: any): Promise<string> {
         if (!session) throw new Error("session is required for history");
         const s = loadSession(session);
         if (!s) throw new Error(`session not found: ${session}`);
+        if (s.unreadable) throw new Error(unreadable(session));
         const limit = Math.max(1, Math.min(Number(args.limit) || 30, 200));
         const messages = s.messages.slice(-limit).map(m => ({
           role: m.role,
@@ -89,6 +94,7 @@ export async function execute(args: any): Promise<string> {
         const role = (args.role === "assistant" ? "assistant" : "system") as "system" | "assistant";
 
         const s = getOrCreateSession(target, "bridge");
+        if (s.unreadable) throw new Error(unreadable(target));
         const body = `[bridge from ${from}] ${text}`;
         appendToSession(s, { role, content: body, ts: Date.now() });
         saveSession(s);
