@@ -408,8 +408,7 @@ Features that matter for single-operator production use:
   rebinding) is refused. The browser reaches the network only through a small
   proxy inside Wardyn that does this check, so frames, scripts and WebSockets
   are covered too, and a proxy set on the computer is not used. Web fetch
-  checks before connecting only, so there a changed address is not stopped,
-  and neither is a name that leads to a private IPv6 address.
+  checks before connecting only, so there a changed address is not stopped.
 - **Skill approval** — a skill that is built or imported waits on the
   Approvals page, which shows every file it would install. Builds are
   checked in a folder under `sandbox/`; nothing is written to `skills/`

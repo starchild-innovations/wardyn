@@ -1,6 +1,7 @@
 import axios, { AxiosError } from "axios";
 import dns from "dns/promises";
 import { URL } from "url";
+import { refusedHost } from "../../src/security/ssrfGuard.js";
 
 /* ────────────────────── parameters ────────────────────── */
 
@@ -23,29 +24,15 @@ export const parameters = {
 
 /* ────────────────────── SSRF protection ────────────────────── */
 
-const BLOCKED_HOSTS = new Set([
-  "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "metadata.google.internal",
-  "169.254.169.254",
-]);
-
-const PRIVATE_RANGES = [
-  { start: 0x0A000000, end: 0x0AFFFFFF },   // 10.0.0.0/8
-  { start: 0xAC100000, end: 0xAC1FFFFF },   // 172.16.0.0/12
-  { start: 0xC0A80000, end: 0xC0A8FFFF },   // 192.168.0.0/16
-  { start: 0x7F000000, end: 0x7FFFFFFF },   // 127.0.0.0/8
-  { start: 0xA9FE0000, end: 0xA9FEFFFF },   // 169.254.0.0/16 (link-local)
-];
-
-function ipToInt(ip: string): number {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((p) => isNaN(p) || p < 0 || p > 255)) return -1;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
-function isPrivateIp(ip: string): boolean {
-  const n = ipToInt(ip);
-  if (n < 0) return false;
-  return PRIVATE_RANGES.some((r) => n >= r.start && n <= r.end);
+/**
+ * The first address a name leads to that is not public, or null. All of them are
+ * checked, IPv4 and IPv6: the connection may use any one of them.
+ */
+export function privateAddress(addresses: string[]): string | null {
+  // On some IPv6-only networks (DNS64) each name also gets a 64:ff9b:: address that stands
+  // for its IPv4 one. The IPv4 address is judged then; on its own, 64:ff9b:: is refused.
+  const own = addresses.filter((a) => !/^64:ff9b::/i.test(a));
+  return (own.length > 0 ? own : addresses).find((a) => refusedHost(a) !== null) ?? null;
 }
 
 async function assertSafeUrl(raw: string, allowlist?: string[], denylist?: string[]): Promise<URL> {
@@ -68,22 +55,19 @@ async function assertSafeUrl(raw: string, allowlist?: string[], denylist?: strin
   }
 
   // Static host checks
-  if (BLOCKED_HOSTS.has(host)) throw new Error(`Blocked: ${host} is not allowed (SSRF protection)`);
-  if (isPrivateIp(host)) throw new Error(`Blocked: private IP ${host} is not allowed (SSRF protection)`);
   if (host.startsWith("[")) throw new Error("Blocked: IPv6 addresses are not allowed");
-  if (/^0\./.test(host)) throw new Error("Blocked: 0.x.x.x addresses are not allowed");
+  const why = refusedHost(host);
+  if (why) throw new Error(`Blocked: ${host} is not allowed (${why}, SSRF protection)`);
 
   // DNS resolution check — catches domains that resolve to private IPs
+  let addresses: string[] = [];
   try {
-    const { address } = await dns.lookup(host);
-    if (BLOCKED_HOSTS.has(address) || isPrivateIp(address)) {
-      throw new Error(`Blocked: ${host} resolves to private IP ${address} (SSRF protection)`);
-    }
-  } catch (err: any) {
-    // Re-throw our own SSRF errors
-    if (err.message?.includes("Blocked:")) throw err;
+    addresses = (await dns.lookup(host, { all: true })).map((a) => a.address);
+  } catch {
     // DNS failure — allow (will fail at network level)
   }
+  const bad = privateAddress(addresses);
+  if (bad) throw new Error(`Blocked: ${host} resolves to private IP ${bad} (SSRF protection)`);
 
   return parsed;
 }

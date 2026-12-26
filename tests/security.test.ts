@@ -968,6 +968,24 @@ async function run() {
 
   const webFetch = await import("../skills/web_fetch_skill/index.js");
 
+  await test("web fetch refuses a name if any of its addresses is private, IPv6 included", async () => {
+    assert.strictEqual(webFetch.privateAddress(["93.184.216.34", "2606:2800:220:1::1"]), null);
+    assert.strictEqual(webFetch.privateAddress([]), null);
+    for (const bad of ["::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1", "10.0.0.1", "0.0.0.0", "100.64.0.1", "169.254.169.254"]) {
+      assert.strictEqual(webFetch.privateAddress(["93.184.216.34", bad]), bad, bad);
+    }
+    // A DNS64 network adds a stand-in for the IPv4 address; the IPv4 address decides.
+    assert.strictEqual(webFetch.privateAddress(["93.184.216.34", "64:ff9b::5db8:d822"]), null);
+    assert.strictEqual(webFetch.privateAddress(["10.0.0.1", "64:ff9b::a00:1"]), "10.0.0.1");
+    assert.strictEqual(webFetch.privateAddress(["64:ff9b::a00:1"]), "64:ff9b::a00:1");
+    // The skill itself: nothing is requested.
+    for (const url of ["http://127.0.0.1:9/", "http://localhost:9/", "http://[::1]:9/", "http://100.64.0.1/", "http://169.254.169.254/"]) {
+      const r = JSON.parse(await webFetch.execute({ url }));
+      assert.strictEqual(r.status, "error", url);
+      assert.match(r.error, /^Blocked: /, url);
+    }
+  });
+
   await test("every redirect hop is checked before it is requested", async () => {
     const asked: string[] = [];
     const checked: string[] = [];
