@@ -64,6 +64,12 @@ function assertSafeUrl(raw: string): URL {
 const blockedText = (hosts: string): string =>
   `Blocked: ${hosts} was not opened (SSRF protection). Private, local and cloud-metadata addresses are refused, and so is a name with no public address.`;
 
+/** Playwright's own message for a missing browser is a banner of several lines. */
+export function launchProblem(err: any): Error {
+  if (!/Executable doesn't exist/i.test(err?.message)) return err;
+  return new Error("The browser skill needs Chromium, which is not installed. In Wardyn's folder, run: npx playwright install chromium");
+}
+
 /** Open a URL, and report a refusal by the proxy (of the address itself, or of one it redirects to) as an error. */
 async function openUrl(s: BrowserSession, page: Page, url: string, options: Parameters<Page["goto"]>[1]): Promise<void> {
   assertSafeUrl(url);
@@ -164,7 +170,7 @@ async function getSession(args: any, meta?: Message): Promise<BrowserSession> {
     // WebRTC would otherwise send UDP packets around the proxy.
     args: ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp"],
   })
-    .catch((err) => { proxy.close(); throw err; });
+    .catch((err) => { proxy.close(); throw launchProblem(err); });
   browser.on("disconnected", () => proxy.close());
   const context = await browser.newContext({
     viewport: { width: 1280, height: 720 },

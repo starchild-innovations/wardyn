@@ -31,6 +31,8 @@ export const openaiProvider: LLMProvider = {
     const supportsEffort = /^(o[134]|gpt-5|gpt-4\.\d-reason)/i.test(model);
     const hasTools = !!(payload.tools?.length);
     const useEffort = supportsEffort && reasoningEffort && !hasTools;
+    // GPT-6 models take tools on Chat Completions only with the effort set to "none".
+    const effort = hasTools && /^gpt-6/i.test(model) ? "none" : useEffort ? reasoningEffort : undefined;
 
     let res: any;
     try {
@@ -45,7 +47,7 @@ export const openaiProvider: LLMProvider = {
             parameters: t.parameters ?? { type: "object", properties: {} }
           }
         })) : undefined,
-        ...(useEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(effort ? { reasoning_effort: effort } : {}),
       }, { headers: { Authorization: `Bearer ${apiKey}` }, signal: payload.signal, timeout: llmTimeoutMs() });
     } catch (err: any) {
       const detail = err.response?.data?.error?.message || err.response?.data || err.message;

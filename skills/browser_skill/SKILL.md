@@ -3,6 +3,8 @@ Purpose: Secure browser automation using headless Chromium. Navigate pages, take
 
 Call name: "browser_skill"
 
+Needs Chromium: if it is missing, tell the user to run `npx playwright install chromium` in Wardyn's folder.
+
 ## Actions
 
 ### Navigation & Page

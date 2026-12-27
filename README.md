@@ -24,6 +24,8 @@ Set `API_TOKEN`, `KEY_PASSPHRASE` and `COOKIE_SECRET` in `.env` to long random v
 
 `npm ci` ends with a count of known vulnerabilities. They are in development-only packages: Electron and the tools that package the desktop app, plus the script runner used for tests. To see only the packages the gateway runs on, use `npm audit --omit=dev`; new advisories appear over time, so check it yourself rather than relying on this README.
 
+The browser skill needs its own copy of Chromium, which `npm ci` does not download. To use that skill, run `npx playwright install chromium` once (on Linux, `npx playwright install --with-deps chromium`, which also installs system packages). Everything else works without it, and `npm run doctor` tells you whether it is there.
+
 Open `http://127.0.0.1:3000/login` and sign in with the `API_TOKEN`.
 
 Then add your model provider's key on the **Setup** page (`/ui/setup.html`), using the same `KEY_PASSPHRASE`. It is stored encrypted in `config/providers.enc`. Or run `npm run store-key` before starting: it stores the key for `LLM_PROVIDER` (default `openai`) from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, and reads `.env`, for example `OPENAI_API_KEY=sk-... KEY_PASSPHRASE=<your passphrase> npm run store-key`. On Windows, put those values in `.env`, run `npm run store-key`, then delete the key line from `.env`: the vault keeps it encrypted, and a plain copy should not stay on disk. Wardyn reads the main provider's key only from this vault; without one, chat falls back to Ollama (see [Model providers and fallback](#model-providers-and-fallback)).
@@ -247,6 +249,8 @@ The mounted folders keep the chats and audit log (`data`), the keys, settings, r
 Hub page. Everything else is lost when you replace the container, for example to update Wardyn: `logs/`,
 `uploads/`, `output/`, and the skills you built or imported. Export those skills on the Hub page first
 (`/ui/hub.html`), then import and approve them again in the new container.
+
+The image has no Chromium, so the browser skill does not work in the container; web fetch does.
 
 The image holds the example persona, not your own `MEMORY.md` or `SOUL.md`. The memory notes start
 empty; add them on the Setup page.

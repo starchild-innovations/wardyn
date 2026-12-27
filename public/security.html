@@ -415,7 +415,7 @@ async function loadStats() {
     banner.className = 'threat-banner ' + s.threatLevel;
     document.getElementById('threatLevel').textContent = s.threatLevel.toUpperCase();
     const blockCount = Object.values(s.blocksByCategory).reduce((a, b) => a + b, 0);
-    const detailMap = { low: 'No blocks in the last hour', medium: 'Some suspicious activity detected', high: 'Multiple blocked commands detected', critical: 'High volume of blocked commands!' };
+    const detailMap = { low: 'No blocks in the last hour', medium: 'Some suspicious activity detected', high: 'Multiple blocked commands or addresses', critical: 'High volume of blocked commands or addresses!' };
     document.getElementById('threatDetail').textContent = detailMap[s.threatLevel] || '';
 
     // Category chart

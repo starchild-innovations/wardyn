@@ -688,6 +688,64 @@ async function run() {
     }
   });
 
+  await test("a refused private address counts as a block and a failed call on the Security page", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const { auditLogger } = await import("../src/security/auditLog.js");
+    const { runAgentLoop, toolProblem } = await import("../src/orchestrator/agentLoop.js");
+    const { paths } = await import("../src/paths.js");
+    const { setProviderName } = await import("../src/llm/router.js");
+    const refusal = "Blocked: 127.0.0.1 is not allowed (private IP, SSRF protection)";
+    let calls = 0;
+    axios.defaults.adapter = async (config: any) => {
+      const call = { id: "r82", type: "function", function: { name: "web_fetch_skill", arguments: '{"url":"http://u:pw@127.0.0.1:9/x?token=abc"}' } };
+      const message = calls++ === 0 ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "It was refused." };
+      return { data: { choices: [{ finish_reason: "stop", message }] }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try {
+      setProviderName("ollama");
+      const before = auditLogger.getStats();
+      const tools: any[] = [{ name: "web_fetch_skill", description: "fetch", path: "", execute: async () => JSON.stringify({ status: "error", url: "x", error: refusal }) }];
+      const msg = { id: "r82", channel: "websocket", userId: "r82", text: "open it", ts: Date.now() } as any;
+      assert.strictEqual((await runAgentLoop(msg, tools, "ollama-local", { sessionId: "r82" })).final, "It was refused.");
+      const after = auditLogger.getStats();
+      assert.strictEqual(after.totalBlocks, before.totalBlocks + 1);
+      assert.strictEqual((after.toolExecsByName.web_fetch_skill?.failures ?? 0) - (before.toolExecsByName.web_fetch_skill?.failures ?? 0), 1);
+      const block = auditLogger.getRecentEvents(1, 0, "block").events[0];
+      assert.deepStrictEqual([block.patternLabel, block.blockedCommand], ["private address", "http://127.0.0.1:9/x"]);
+      assert.strictEqual(toolProblem('{"status":"ok","text":"\\"status\\":\\"error\\""}'), undefined);
+      assert.strictEqual(toolProblem("plain text"), undefined);
+    } finally {
+      axios.defaults.adapter = savedAdapter;
+      rmSync(paths.config("provider.json"), { force: true });
+    }
+  });
+
+  await test("a GPT-6 model gets tools with no reasoning effort, and Setup offers no model that cannot chat", async () => {
+    const axios = (await import("axios")).default;
+    const savedAdapter = axios.defaults.adapter;
+    const savedModel = process.env.OPENAI_MODEL;
+    const { openaiProvider } = await import("../src/llm/providers/openai.js");
+    let sent: any;
+    axios.defaults.adapter = async (config: any) => {
+      sent = JSON.parse(config.data);
+      return { data: { choices: [{ finish_reason: "stop", message: { role: "assistant", content: "hi" } }] }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try {
+      const tools = [{ name: "x", description: "x" }];
+      const messages = [{ role: "user", content: "hi" }];
+      for (const [model, withTools, effort] of [["gpt-6-luna", true, "none"], ["gpt-6-luna", false, undefined], ["gpt-5.4", true, undefined], ["gpt-5.4", false, "medium"]] as const) {
+        process.env.OPENAI_MODEL = model;
+        await openaiProvider.callLLM({ messages, ...(withTools ? { tools } : {}) } as any, "k");
+        assert.deepStrictEqual([sent.model, sent.reasoning_effort], [model, effort]);
+      }
+    } finally {
+      axios.defaults.adapter = savedAdapter;
+      if (savedModel === undefined) delete process.env.OPENAI_MODEL; else process.env.OPENAI_MODEL = savedModel;
+    }
+    assert.doesNotMatch(readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8"), /gpt-5\.4-pro/);
+  });
+
   await test("a refused key, an unknown model and a rate limit get plain messages", async () => {
     const axios = (await import("axios")).default;
     const savedAdapter = axios.defaults.adapter;

@@ -147,6 +147,12 @@ async function main() {
     } catch (e: any) { return { level: "fail", detail: e.message }; }
   });
 
+  await check("browser skill", async () => {
+    const { chromium } = await import("playwright");
+    if (existsSync(chromium.executablePath())) return { level: "ok", detail: "Chromium installed" };
+    return { level: "warn", detail: "Chromium is not installed, so the browser skill cannot run: npx playwright install chromium" };
+  });
+
   await check("signing keypair", () => {
     const pp = process.env.KEY_PASSPHRASE;
     if (!pp) return { level: "warn", detail: "KEY_PASSPHRASE not set — cannot inspect vault" };

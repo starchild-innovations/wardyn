@@ -599,6 +599,13 @@ async function run() {
         assert.match(source, /proxy: \{ server: proxy\.url \}/);
         assert.strictEqual(source.match(/\.goto\(/g)!.length, 1, "every page is opened through openUrl");
       });
+
+      await test("a missing Chromium is one plain line with the command that installs it", async () => {
+        const { launchProblem } = await import("../skills/browser_skill/index.js");
+        assert.match(launchProblem(new Error("browserType.launch: Executable doesn't exist at C:\\x\n╔══╗")).message, /^The browser skill needs Chromium.*npx playwright install chromium$/);
+        const other = new Error("something else");
+        assert.strictEqual(launchProblem(other), other);
+      });
     } finally {
       proxy.close(); site.closeAllConnections(); site.close();
     }

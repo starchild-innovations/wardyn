@@ -353,9 +353,13 @@ async function runTurn(
       const durationMs = Date.now() - startTime;
 
       // Log tool execution to audit trail
+      const problem = error ?? toolProblem(output);
+      if (problem && isAddressRefusal(problem)) {
+        auditLogger.logBlock("private address", addressOf(parsed.args) ?? problem, msg.channel, sid);
+      }
       auditLogger.logToolExec(
         parsed.name, parsed.args, msg.channel, sid,
-        durationMs, !error, error
+        durationMs, !problem, problem
       );
 
       toolResults.push({ name: parsed.name, output, error });
@@ -455,6 +459,31 @@ async function buildUserContent(text: string, attachments?: Attachment[]): Promi
   }
 
   return parts;
+}
+
+/** The error in a result such as {"status":"error","error":"..."}: the call ran, but what it was for failed. */
+export function toolProblem(output: unknown): string | undefined {
+  if (typeof output !== "string" || !output.startsWith("{") || !output.includes('"status":"error"')) return undefined;
+  try {
+    const result = JSON.parse(output);
+    return result.status === "error" ? String(result.error || "failed") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Web fetch or the browser refused a private, local or cloud-metadata address. */
+const isAddressRefusal = (problem: string): boolean =>
+  /^Blocked: .*(?:SSRF protection|IPv6 addresses are not allowed)/.test(problem);
+
+/** The address asked for, without a password or query, which can hold secrets. */
+function addressOf(args: any): string | undefined {
+  try {
+    const url = new URL(args.url);
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    return undefined;
+  }
 }
 
 function validateArgs(args: any, channel?: string, sessionId?: string) {
