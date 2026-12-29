@@ -37,7 +37,8 @@
       }
     }
     const params = new URLSearchParams(location.search);
-    const next = safeNext(params.get("next"), location.origin);
+    // With no page asked for, "/" picks one: Setup until a provider key is stored.
+    const next = params.has("next") ? safeNext(params.get("next"), location.origin) : "/";
     document.getElementById("f").addEventListener("submit", async (e) => {
       e.preventDefault();
       const token = document.getElementById("token").value;

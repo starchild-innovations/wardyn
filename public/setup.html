@@ -180,6 +180,7 @@
   </div>
 
 <script>
+const providerNames = { openai: 'OpenAI', anthropic: 'Anthropic', ollama: 'Ollama' };
 const providerLabels = {
   openai: 'OpenAI API Key',
   anthropic: 'Anthropic API Key',
@@ -433,12 +434,12 @@ async function fetchStatus() {
     const j = await r.json();
     const dot = document.getElementById('statusDot');
     const text = document.getElementById('statusVault');
-    if (j.hasVault) {
+    if (j.providerReady) {
       dot.className = 'status-dot ok';
-      text.textContent = 'Vault found';
+      text.textContent = j.provider === 'ollama' ? 'Ollama needs no key' : `Key stored for ${providerNames[j.provider] || j.provider}`;
     } else {
       dot.className = 'status-dot warn';
-      text.textContent = 'No vault yet';
+      text.textContent = `No key for ${providerNames[j.provider] || j.provider} yet: add one under LLM Provider`;
     }
   } catch (e) {
     document.getElementById('statusVault').textContent = 'Error: ' + e;
@@ -518,7 +519,9 @@ saveKeyBtn.onclick = async () => {
     });
     const j = await r.json();
     if (j.ok) {
-      keyMsg.textContent = `Saved ${j.provider} key to encrypted vault.`;
+      const active = document.getElementById('activeProvider').textContent;
+      keyMsg.textContent = `Saved ${j.provider} key to encrypted vault.`
+        + (active && active !== j.provider ? ` Chats still go to ${active} first: press "Set as Active Provider" above to use ${j.provider}.` : '');
       keyMsg.className = 'msg ok';
       fetchStatus();
     } else {

@@ -19,6 +19,7 @@ import { paths } from "../src/paths.js";
 import { loadChannelConfig } from "../src/channels/channelConfig.js";
 import { loadSkills } from "../src/skills/loader.js";
 import { getProviderName, getModelConfig } from "../src/llm/router.js";
+import { buildProblem } from "./buildStamp.mjs";
 import { getHeartbeatHealth } from "../src/orchestrator/heartbeat.js";
 import { assertProdAuthConfig, weakCookieSecretWarning } from "../src/security/auth.js";
 
@@ -58,10 +59,16 @@ async function main() {
     return { level: "ok", detail: `${j.name} v${j.version}` };
   });
 
+  // The line above is the source's version; npm start runs the built files.
+  await check("build", () => {
+    const problem = buildProblem(appRoot);
+    return problem ? { level: "fail", detail: problem } : { level: "ok", detail: "dist/ matches the source" };
+  });
+
   await check("node version", () => {
     const major = Number(process.versions.node.split(".")[0]);
     if (major < 20) return { level: "fail", detail: `node ${process.versions.node} (<20)` };
-    if (major < 22) return { level: "warn", detail: `node ${process.versions.node} (22+ recommended)` };
+    if (major !== 22 && major !== 24) return { level: "warn", detail: `node ${process.versions.node} (use 22 or 24)` };
     return { level: "ok", detail: `node ${process.versions.node}` };
   });
 
@@ -103,8 +110,14 @@ async function main() {
     if (!pp) return { level: "warn", detail: "KEY_PASSPHRASE not set — vault cannot be read" };
     try {
       const keys = loadKeys(pp);
-      const names = Object.keys(keys).filter(k => !k.startsWith("channel:"));
-      return { level: "ok", detail: `${names.length} provider key(s): ${names.join(", ") || "(none)"}` };
+      // The vault also holds channel tokens and Wardyn's own signing key.
+      const names = ["openai", "anthropic"].filter(k => !!keys[k]);
+      const active = getProviderName();
+      if (active !== "ollama" && !names.includes(active)) {
+        const others = names.length ? ` (stored: ${names.join(", ")})` : "";
+        return { level: "warn", detail: `no key stored for ${active}, the active provider${others}. Add it on the Setup page, or run npm run store-key` };
+      }
+      return { level: "ok", detail: `${names.length} provider key(s): ${names.join(", ") || "(none; Ollama needs none)"}` };
     } catch (e: any) { return { level: "fail", detail: `decrypt failed: ${e.message}` }; }
   });
 

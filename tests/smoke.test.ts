@@ -114,6 +114,18 @@ async function run() {
     const login = await req("POST", "/api/auth/login", { body: { token: TOKEN } });
     check("/api/auth/login 200", login.status === 200);
 
+    // 5b. with no provider key stored, the bare address leads to Setup
+    check("/api/setup/status says the provider has no key", apiOk.body?.providerReady === false, JSON.stringify(apiOk.body));
+    const home = await new Promise<string | undefined>((resolve) => {
+      const r = http.request({ host: "127.0.0.1", port: PORT, method: "GET", path: "/", headers: { "x-api-token": TOKEN } }, res => {
+        resolve(res.headers.location);
+        res.resume();
+      });
+      r.on("error", () => resolve(undefined));
+      r.end();
+    });
+    check("/ goes to Setup while no provider key is stored", home === "/ui/setup.html", String(home));
+
     // 6. login rejection
     const badLogin = await req("POST", "/api/auth/login", { body: { token: "bad" } });
     check("/api/auth/login 401 for bad token", badLogin.status === 401);

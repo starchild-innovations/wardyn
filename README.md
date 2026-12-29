@@ -8,7 +8,7 @@ what to configure, and how to keep it safe in production.
 
 ## Quickstart (dev)
 
-Needs Node.js 22 or later (the `isolated-vm` sandbox does not build on older versions), and a key for OpenAI or Anthropic, or Ollama running on your own machine.
+Needs Node.js 22 or 24, the versions the `isolated-vm` sandbox has ready-made files for. On Node.js 26 `npm ci` fails, because the sandbox does not compile there yet. You also need a key for OpenAI or Anthropic, or Ollama running on your own machine.
 
 ```bash
 git clone https://github.com/starchild-innovations/wardyn.git
@@ -28,7 +28,21 @@ The browser skill needs its own copy of Chromium, which `npm ci` does not downlo
 
 Open `http://127.0.0.1:3000/login` and sign in with the `API_TOKEN`.
 
-Then add your model provider's key on the **Setup** page (`/ui/setup.html`), using the same `KEY_PASSPHRASE`. It is stored encrypted in `config/providers.enc`. Or run `npm run store-key` before starting: it stores the key for `LLM_PROVIDER` (default `openai`) from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, and reads `.env`, for example `OPENAI_API_KEY=sk-... KEY_PASSPHRASE=<your passphrase> npm run store-key`. On Windows, put those values in `.env`, run `npm run store-key`, then delete the key line from `.env`: the vault keeps it encrypted, and a plain copy should not stay on disk. Wardyn reads the main provider's key only from this vault; without one, chat falls back to Ollama (see [Model providers and fallback](#model-providers-and-fallback)).
+Then add your model provider's key on the **Setup** page (`/ui/setup.html`), using the same `KEY_PASSPHRASE`. It is stored encrypted in `config/providers.enc`. OpenAI is the active provider at first: to use Anthropic or Ollama, choose it there and also press **Set as Active Provider**. Or run `npm run store-key` before starting: it stores the key for `LLM_PROVIDER` (default `openai`) from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, and reads `.env`, for example `OPENAI_API_KEY=sk-... KEY_PASSPHRASE=<your passphrase> npm run store-key`. On Windows, put those values in `.env`, run `npm run store-key`, then delete the key line from `.env`: the vault keeps it encrypted, and a plain copy should not stay on disk. Wardyn reads the main provider's key only from this vault; without one, chat falls back to Ollama (see [Model providers and fallback](#model-providers-and-fallback)).
+
+### Updating
+
+Stop Wardyn, then in its folder run:
+
+```bash
+npm run backup
+git pull
+npm ci
+npm run build
+npm start
+```
+
+`npm start` runs the built files in `dist/`, which `git pull` does not change. If they are not from the source you have, it stops and tells you to run `npm run build`; `npm run doctor` checks the same. For Docker, build a new image and replace the container (see [Deploy](#deploy) for what is kept).
 
 ## Environment
 

@@ -5,6 +5,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { writeBuildStamp } from "./buildStamp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, "..");
@@ -56,3 +57,7 @@ for (const entry of await fs.readdir(path.join(REPO, "skills"), { withFileTypes:
   skillDocs++;
 }
 console.log(`  copied ${skillDocs} SKILL.md files`);
+
+// doctor.ts imports it, and tsc does not copy .mjs files.
+await fs.copyFile(path.join(REPO, "scripts", "buildStamp.mjs"), path.join(REPO, "dist", "scripts", "buildStamp.mjs"));
+writeBuildStamp(REPO);

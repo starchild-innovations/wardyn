@@ -764,7 +764,7 @@ async function run() {
         "/\t/evil.example/", "\\\\evil.example", "ui/hub.html", "data:text/html,x"]) {
         assert.strictEqual(safeNext(bad, origin), "/ui/hub.html", String(bad));
       }
-      assert.ok(/location\.href = next;/.test(html) && /const next = safeNext\(/.test(html), "the page uses safeNext for its redirect");
+      assert.ok(/location\.href = next;/.test(html) && /const next = params\.has\("next"\) \? safeNext\(.*\) : "\/";/.test(html), "the page uses safeNext for its redirect");
     });
   }
 

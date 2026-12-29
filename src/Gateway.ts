@@ -154,7 +154,11 @@ app.get("/login", (_req, res) => res.sendFile(path.join(APP_ROOT, "public", "log
 // page. With a separate admin port, only that port has these pages.
 app.get("/", (req, res, next) => {
   if (ADMIN_PORT && (req.socket as any).localPort !== ADMIN_PORT) return next();
-  res.redirect(302, isAuthenticated(req) ? "/ui/hub.html" : "/login");
+  if (!isAuthenticated(req)) return res.redirect(302, "/login");
+  // Chats cannot use the chosen provider until it has a key, so a new user starts there.
+  const provider = getProviderName();
+  const ready = provider === "ollama" || loadedProviders().includes(provider);
+  res.redirect(302, ready ? "/ui/hub.html" : "/ui/setup.html");
 });
 // Login is pre-CSRF because it is how a session is first established.
 app.post("/api/auth/login", rateLimit, (req, res) => {
@@ -205,7 +209,12 @@ function normalizeSlack(body: any): Message {
 
 // --- Setup & configuration endpoints ---
 app.get("/api/setup/status", requireAuth, (_req, res) => {
-  res.json({ hasVault: fs.existsSync(paths.config("providers.enc")) });
+  const provider = getProviderName();
+  res.json({
+    hasVault: fs.existsSync(paths.config("providers.enc")),
+    provider,
+    providerReady: provider === "ollama" || loadedProviders().includes(provider),
+  });
 });
 
 app.post("/api/setup/store-key", requireAuth, (req, res) => {

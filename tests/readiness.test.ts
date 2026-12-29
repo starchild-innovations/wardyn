@@ -914,6 +914,79 @@ async function run() {
     }
   });
 
+  // ─────── round 84 ───────
+  section("round 84: stale build, provider key checks, store-key");
+
+  await test("npm start refuses built files that are not from this source", async () => {
+    const { writeBuildStamp, buildProblem } = await import("../scripts/buildStamp.mjs");
+    const root = mkdtempSync(path.join(os.tmpdir(), "wardyn-stamp-"));
+    const put = (rel: string, text: string) => {
+      mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      writeFileSync(path.join(root, rel), text);
+    };
+    try {
+      put("package.json", JSON.stringify({ version: "0.1.0" }));
+      put("src/a.ts", "one\n");
+      assert.match(buildProblem(root)!, /not been built yet/);
+      put("dist/src/Gateway.js", "");
+      assert.match(buildProblem(root)!, /earlier version.*npm run build/, "a build from before the stamp");
+      writeBuildStamp(root);
+      assert.strictEqual(buildProblem(root), null);
+      put("src/a.ts", "one\r\n");
+      assert.strictEqual(buildProblem(root), null, "line endings are not a change");
+      put("skills/mine/index.ts", "built in the app");
+      assert.strictEqual(buildProblem(root), null, "a skill you built does not stop the next start");
+      put("src/a.ts", "two\n");
+      assert.match(buildProblem(root)!, /source has changed/);
+      put("package.json", JSON.stringify({ version: "0.2.0" }));
+      assert.match(buildProblem(root)!, /version 0\.1\.0, but this is 0\.2\.0/);
+      const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+      assert.match(pkg.scripts.start, /^node scripts\/checkBuild\.mjs && /);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await test("doctor does not count Wardyn's own signing key as a provider key", async () => {
+    const { spawnSync } = await import("child_process");
+    const { storeKey } = await import("../src/security/keyVault.js");
+    const prev = process.env.DATA_DIR;
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-doctor-nokey-"));
+    try {
+      process.env.DATA_DIR = fresh;
+      storeKey("_signing:private", "x", "doctor-pass-phrase");
+      storeKey("_signing:public", "y", "doctor-pass-phrase");
+      const cli = path.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+      const out = spawnSync(process.execPath, [cli, path.join("scripts", "doctor.ts"), "--json"], {
+        encoding: "utf8", timeout: 60_000,
+        env: { ...process.env, DATA_DIR: fresh, KEY_PASSPHRASE: "doctor-pass-phrase", LLM_PROVIDER: "openai" },
+      });
+      const text = String(out.stdout);
+      const row = (JSON.parse(text.slice(text.indexOf("[\n"))) as any[]).find(r => r.name === "key vault");
+      assert.strictEqual(row.level, "warn", row.detail);
+      assert.match(row.detail, /no key stored for openai/);
+    } finally {
+      process.env.DATA_DIR = prev;
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  await test("store-key without a key says what is missing in one line", async () => {
+    const { spawnSync } = await import("child_process");
+    const fresh = mkdtempSync(path.join(os.tmpdir(), "wardyn-storekey-"));
+    try {
+      const cli = path.join(process.cwd(), "node_modules", "tsx", "dist", "cli.mjs");
+      const out = spawnSync(process.execPath, [cli, path.join(process.cwd(), "scripts", "storeKey.ts")], {
+        cwd: fresh, encoding: "utf8", timeout: 60_000,
+        env: { ...process.env, DATA_DIR: fresh, LLM_PROVIDER: "openai", OPENAI_API_KEY: "", KEY_PASSPHRASE: "p" },
+      });
+      assert.strictEqual(out.status, 1);
+      assert.match(out.stderr.trim(), /^OPENAI_API_KEY not set\. .*$/);
+    } finally {
+      try { rmSync(fresh, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   // ─────── round 79 ───────
   section("round 79: surface split, turns, empty replies, Telegram, backup");
 
