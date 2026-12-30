@@ -138,7 +138,7 @@
     <div class="cards">
       <div class="card danger"><div class="value" id="totalBlocks">0</div><div class="label">Total Blocks</div></div>
       <div class="card"><div class="value" id="totalExecs">0</div><div class="label">Tool Executions</div></div>
-      <div class="card success"><div class="value" id="successRate">100%</div><div class="label">Success Rate</div></div>
+      <div class="card success"><div class="value" id="successRate">-</div><div class="label">Success Rate</div></div>
       <div class="card"><div class="value" id="lastBlock">-</div><div class="label">Last Block</div></div>
     </div>
 
@@ -401,7 +401,7 @@ async function loadStats() {
 
     document.getElementById('totalBlocks').textContent = s.totalBlocks;
     document.getElementById('totalExecs').textContent = s.totalToolExecs;
-    document.getElementById('successRate').textContent = Math.round(s.toolExecSuccessRate * 100) + '%';
+    document.getElementById('successRate').textContent = s.totalToolExecs ? Math.round(s.toolExecSuccessRate * 100) + '%' : '-';
 
     if (s.lastBlockTs) {
       const ago = Math.round((Date.now() - s.lastBlockTs) / 1000);
@@ -663,7 +663,7 @@ async function loadHistory() {
     // Summary
     document.getElementById('histTotal').textContent = j.totals.total;
     document.getElementById('histFailures').textContent = j.totals.failures;
-    document.getElementById('histSuccess').textContent = (j.totals.successRate * 100).toFixed(1) + '%';
+    document.getElementById('histSuccess').textContent = j.totals.total ? (j.totals.successRate * 100).toFixed(1) + '%' : '-';
 
     // Per-tool table
     const tbody = document.getElementById('historyTable');

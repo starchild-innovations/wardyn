@@ -1422,6 +1422,22 @@ async function run() {
     assert.doesNotMatch(readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8"), /gpt-4o|gpt-4\.1/);
   });
 
+  await test("round 85: the Security page shows no success rate until a tool has run", async () => {
+    const page = readFileSync(path.join(process.cwd(), "public", "security.html"), "utf8");
+    assert.match(page, /id="successRate">-</);
+    const load = page.slice(page.indexOf("async function loadStats()"), page.indexOf("// Threat banner")) + "} catch (e) { throw e; } }";
+    const shown = async (totalToolExecs: number, toolExecSuccessRate: number) => {
+      const cells: Record<string, { textContent: string }> = {};
+      const doc = { getElementById: (id: string) => (cells[id] ??= { textContent: "" }) };
+      const fetchStub = async () => ({ json: async () => ({ ok: true, stats: { totalBlocks: 0, totalToolExecs, toolExecSuccessRate, lastBlockTs: 0 } }) });
+      await new Function("document", "fetch", "authHeaders", `${load}; return loadStats();`)(doc, fetchStub, () => ({}));
+      return cells.successRate.textContent;
+    };
+    assert.strictEqual(await shown(0, 1), "-");
+    assert.strictEqual(await shown(4, 0.75), "75%");
+    assert.strictEqual(await shown(2, 0), "0%");
+  });
+
   // ─────── summary ───────
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) {

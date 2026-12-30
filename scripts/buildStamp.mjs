@@ -53,7 +53,7 @@ export function buildProblem(root) {
   try {
     built = JSON.parse(readFileSync(stampFile(root), "utf8"));
   } catch {
-    return `The built files in dist/ are from an earlier version than this one (${now.version}). Run: npm run build`;
+    return `The built files in dist/ may be from an earlier version than this one (${now.version}). Run: npm run build`;
   }
   if (built.version !== now.version) {
     return `The built files in dist/ are version ${built.version}, but this is ${now.version}. Run: npm run build`;
