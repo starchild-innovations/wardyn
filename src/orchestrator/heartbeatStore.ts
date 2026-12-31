@@ -1,8 +1,9 @@
 /**
  * Heartbeat Job Store — CRUD operations backed by SQLite.
  *
- * On first run, seeds from config/heartbeat.json (if present) so existing
- * configurations migrate automatically. After that, the JSON file is ignored.
+ * At each start, jobs in config/heartbeat.json whose names are new are added.
+ * A job that is already here is never changed from the file, and one that was
+ * deleted here is not brought back by it.
  */
 
 import { existsSync, readFileSync } from "fs";
@@ -25,7 +26,7 @@ function rowToJob(r: any): HeartbeatJob {
   };
 }
 
-/* ───────── Seed from JSON (one-time migration) ───────── */
+/* ───────── Add new jobs from JSON ───────── */
 
 export function seedFromJson(): number {
   if (!existsSync(CONFIG_PATH)) return 0;
@@ -33,7 +34,9 @@ export function seedFromJson(): number {
   let jobs: HeartbeatJob[];
   try {
     jobs = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
-  } catch {
+    if (!Array.isArray(jobs)) throw new Error("it must hold a list of jobs");
+  } catch (err: any) {
+    console.warn(`Heartbeat: config/heartbeat.json was not read: ${err.message}`);
     return 0;
   }
 
@@ -46,8 +49,11 @@ export function seedFromJson(): number {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  const deleted = db.prepare("SELECT 1 FROM heartbeat_deleted WHERE name = ?");
+
   let count = 0;
   for (const j of jobs) {
+    if (!j?.name || deleted.get(j.name)) continue;
     const result = stmt.run(
       j.name, j.cron, j.prompt,
       j.enabled !== false ? 1 : 0,
@@ -89,6 +95,7 @@ export function createJob(job: HeartbeatJob): HeartbeatJob {
     job.scanWindowMs ?? 7_200_000,
     now, now,
   );
+  db.prepare("DELETE FROM heartbeat_deleted WHERE name = ?").run(job.name);
   return getJob(job.name)!;
 }
 
@@ -116,5 +123,8 @@ export function updateJob(name: string, updates: Partial<Omit<HeartbeatJob, "nam
 export function deleteJob(name: string): boolean {
   const db = getDb();
   const result = db.prepare("DELETE FROM heartbeat_jobs WHERE name = ?").run(name);
-  return result.changes > 0;
+  if (result.changes === 0) return false;
+  // Remembered, so that config/heartbeat.json does not bring it back at the next start.
+  db.prepare("INSERT OR REPLACE INTO heartbeat_deleted (name, deleted_at) VALUES (?, ?)").run(name, Date.now());
+  return true;
 }

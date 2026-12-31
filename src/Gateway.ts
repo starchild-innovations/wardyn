@@ -1018,7 +1018,7 @@ app.post("/api/heartbeat/jobs/:name/trigger", requireAuth, async (req, res) => {
   const name = req.params.name;
   try {
     const result = await heartbeatCtrl.triggerJob(name);
-    res.json({ ok: true, result: result?.final ?? null });
+    res.json({ ok: true, result: result?.final ?? (result?.skipped ? `Nothing was done: ${result.reason}` : null) });
   } catch (err: any) {
     res.status(400).json({ ok: false, error: err.message });
   }
@@ -1188,7 +1188,7 @@ if (ADMIN_PORT) {
 attachWebSocket(server, skills, () => getProviderKey(), API_TOKEN);
 if (adminServer) attachWebSocket(adminServer, skills, () => getProviderKey(), API_TOKEN);
 
-// Seed heartbeat jobs from JSON config on first run, then start from SQLite
+// Add new heartbeat jobs from config/heartbeat.json, then start from SQLite
 seedPersonalFiles();
 
 const seeded = seedFromJson();

@@ -8,7 +8,7 @@ Trade on Hyperliquid DEX -- spot and perpetual futures.
 |--------|-------------|----------------|
 | `place_order` | Place a limit or market order | `symbol`, `side`, `size` |
 | `cancel_order` | Cancel a specific order | `symbol`, `order_id` |
-| `cancel_all` | Cancel all open orders | none |
+| `cancel_all` | Cancel all open orders, or only those of `symbol` | none |
 | `positions` | Get open perpetual positions | none |
 | `balances` | Get spot + perp account balances | none |
 | `open_orders` | List all open orders | none |
@@ -24,6 +24,9 @@ Trade on Hyperliquid DEX -- spot and perpetual futures.
 ```json
 { "action": "place_order", "symbol": "BTC", "side": "buy", "size": 0.01, "order_type": "market" }
 ```
+
+A market order is sent as an immediate-or-cancel order at most 0.5% past the current price, so in a fast market only part of it,
+or none, may fill. To close a position, send the opposite `side`, the position's size and `"reduce_only": true`.
 
 ### Limit sell 1 ETH perpetual at $3500
 ```json
@@ -51,6 +54,14 @@ Tell the user the filled size, not only that the order was filled.
 If the connection fails while an order or cancel is being sent, the reply says it is not known whether it went through.
 Check `open_orders` and `positions` before sending it again.
 
+### Cancel every open BTC perpetual order
+```json
+{ "action": "cancel_all", "symbol": "BTC" }
+```
+This includes stop losses and take profits on that symbol; the reply lists each cancelled order and says how many other orders stay open.
+For a spot token, add `"market_type": "spot"`. Without `symbol` it cancels every order in every market. A symbol the exchange does not
+have cancels nothing.
+
 ### Set 10x isolated leverage on SOL
 ```json
 { "action": "set_leverage", "symbol": "SOL", "leverage": 10, "margin_mode": "isolated" }
@@ -70,20 +81,20 @@ Set via: Setup page > Skill Secrets > hyperliquid_skill
 | Param | Type | Description |
 |-------|------|-------------|
 | `action` | string | Required. One of the actions above. |
-| `symbol` | string | Trading symbol: BTC, ETH, SOL, etc. |
+| `symbol` | string | Trading symbol: BTC, ETH, SOL, etc., in any letter case. Means the perp unless `market_type` is spot. The names in `open_orders` and `positions` (`BTC-PERP`, `HYPE-SPOT`) work too. An unknown name is refused and nothing is sent. |
 | `side` | string | buy or sell (any letter case; long and short mean the same). Any other value is refused and nothing is sent. |
 | `size` | number | Order size in base asset units |
 | `price` | number | Limit price. Required for limit orders: without it the order is refused and nothing is sent. For a stop loss or take profit it is optional: the worst price the triggered order may fill at (default: 10% past `trigger_price`). |
 | `order_type` | string | limit (default) or market, in any letter case. Any other value is refused. |
-| `tif` | string | Gtc, Ioc, or Alo |
-| `reduce_only` | boolean | Reduce-only order (default: false) |
+| `tif` | string | Gtc, Ioc, or Alo, for limit orders. Market orders are always Ioc. |
+| `reduce_only` | boolean | Reduce-only order (default: false; a stop loss or take profit always is one) |
 | `market_type` | string | perp (default) or spot, in any letter case. Any other value is refused. |
 | `trigger_price` | number | Trigger price for SL/TP. Must be sent together with `tp_sl`; one without the other is refused and nothing is sent. |
 | `tp_sl` | string | tp (take profit) or sl (stop loss). Must be sent together with `trigger_price`. |
 | `order_id` | number | Order ID for cancel/status |
-| `leverage` | number | Leverage multiplier (1-200) |
+| `leverage` | number | Leverage multiplier, a whole number up to the asset's maximum (see `markets`) |
 | `margin_mode` | string | cross (default) or isolated |
-| `amount` | number | USDC amount for transfers |
+| `amount` | number | USDC amount for transfers, at most 6 decimals |
 | `direction` | string | spot_to_perp or perp_to_spot |
 | `wallet_address` | string | Override wallet for info queries |
 

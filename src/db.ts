@@ -155,6 +155,12 @@ function migrate(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 
+    -- Heartbeat jobs deleted by the user, which config/heartbeat.json must not bring back.
+    CREATE TABLE IF NOT EXISTS heartbeat_deleted (
+      name        TEXT PRIMARY KEY,
+      deleted_at  INTEGER NOT NULL
+    );
+
     -- ─────────── Heartbeat Jobs ───────────
     CREATE TABLE IF NOT EXISTS heartbeat_jobs (
       name            TEXT PRIMARY KEY,

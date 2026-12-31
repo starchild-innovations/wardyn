@@ -136,6 +136,8 @@ interface CronFields {
   daysOfWeek: number[];
   /** Both day fields are restricted: the job runs when either one matches, as in standard cron. */
   eitherDay: boolean;
+  /** The hour field names hours, rather than starting with a star. */
+  fixedHours: boolean;
 }
 
 // Strict token regex: only digits, *, -, /, , allowed
@@ -201,6 +203,7 @@ function parseCron(expr: string): CronFields {
     // 7 is Sunday too.
     daysOfWeek: [...new Set(parseField(parts[4], 0, 7).filter(d => d < 7 || !parts[4].startsWith("*")).map(d => d % 7))],
     eitherDay: !parts[2].startsWith("*") && !parts[4].startsWith("*"),
+    fixedHours: !parts[1].startsWith("*"),
   };
 }
 
@@ -265,8 +268,26 @@ function matchesFields(fields: CronFields, dt: ReturnType<typeof dateInTz>): boo
   );
 }
 
-/** Find the next occurrence after `after` date, respecting timezone */
-function nextOccurrence(expr: string, after: Date, timezone?: string): Date {
+/**
+ * The earlier moment with the same date and clock time as `d`, when the clocks
+ * have just gone back (by an hour, or half an hour in a few places), or null.
+ */
+function firstPassOf(d: Date, timezone?: string): Date | null {
+  const now = JSON.stringify(dateInTz(d, timezone));
+  for (const minutes of [60, 30]) {
+    const earlier = new Date(d.getTime() - minutes * 60000);
+    if (JSON.stringify(dateInTz(earlier, timezone)) === now) return earlier;
+  }
+  return null;
+}
+
+/**
+ * Find the next occurrence after `after` date, respecting timezone. `taken` is
+ * the run that has just been dealt with: when the clocks go back, a job set for
+ * a fixed hour does not run a second time in the repeated hour, as in standard
+ * cron. A job set for every hour or every few minutes keeps its pace.
+ */
+function nextOccurrence(expr: string, after: Date, timezone?: string, taken?: Date): Date {
   const fields = parseCron(expr);
   const d = new Date(after.getTime() + 60000); // at least 1 min in future
   d.setSeconds(0, 0);
@@ -275,7 +296,8 @@ function nextOccurrence(expr: string, after: Date, timezone?: string): Date {
   for (let i = 0; i < 527040; i++) {
     const dt = dateInTz(d, timezone);
     if (matchesFields(fields, dt)) {
-      return d;
+      const first = taken && fields.fixedHours ? firstPassOf(d, timezone) : null;
+      if (!first || first.getTime() > taken!.getTime()) return d;
     }
     d.setTime(d.getTime() + 60000);
   }
@@ -469,7 +491,7 @@ async function handleCheck(start: number): Promise<string> {
         job.runCount++;
       }
       try {
-        job.nextRun = nextOccurrence(job.schedule, now, job.timezone).toISOString();
+        job.nextRun = nextOccurrence(job.schedule, now, job.timezone, new Date(job.nextRun)).toISOString();
       } catch {
         job.active = false;
       }

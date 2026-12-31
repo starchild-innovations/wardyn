@@ -23,7 +23,7 @@ export const parameters = {
         "markets", "prices", "set_leverage", "transfer",
       ],
       description:
-        "Action: place_order (limit/market), cancel_order (by oid), cancel_all (all open), " +
+        "Action: place_order (limit/market), cancel_order (by oid), cancel_all (every open order, or only those of `symbol` when it is given), " +
         "positions (open perp positions), balances (spot + perp balances), open_orders, " +
         "order_status (by oid), markets (available assets), prices (all mid prices), " +
         "set_leverage (perp leverage), transfer (between spot and perp).",
@@ -32,7 +32,7 @@ export const parameters = {
     // -- Order placement --
     symbol: {
       type: "string",
-      description: "Trading symbol. Perps: 'BTC', 'ETH', 'SOL'. Spot: 'PURR', 'HYPE'. Case-insensitive.",
+      description: "Trading symbol. Perps: 'BTC', 'ETH', 'SOL'. Spot: 'PURR', 'HYPE' with market_type 'spot'. Names from open_orders and positions such as 'BTC-PERP' or 'HYPE-SPOT' work too. Case-insensitive.",
     },
     side: {
       type: "string",
@@ -50,7 +50,7 @@ export const parameters = {
     order_type: {
       type: "string",
       enum: ["limit", "market"],
-      description: "Order type (default: limit). Market orders use IOC.",
+      description: "Order type (default: limit). Market orders always use IOC, whatever tif says.",
     },
     tif: {
       type: "string",
@@ -64,7 +64,7 @@ export const parameters = {
     market_type: {
       type: "string",
       enum: ["perp", "spot"],
-      description: "Market type: perp (perpetual futures) or spot. Default: perp.",
+      description: "Market type: perp (perpetual futures) or spot. Default: perp. For cancel_all without a symbol: leave out for both.",
     },
 
     // -- Stop loss / take profit --
@@ -87,7 +87,7 @@ export const parameters = {
     // -- Leverage --
     leverage: {
       type: "number",
-      description: "Leverage multiplier (1-200 depending on asset).",
+      description: "Leverage multiplier, a whole number. The exchange sets the highest one per asset.",
     },
     margin_mode: {
       type: "string",
@@ -130,6 +130,21 @@ function getSecret(name: string): string {
   return process.env[name] ?? "";
 }
 
+/**
+ * The exchange SDK, REST only. With the first order or cancel the SDK also
+ * sends a "set referrer" request of its own and does not wait for the answer.
+ * Unhandled, a failure of that request would stop the whole process, so it is
+ * caught here.
+ */
+export function createSdk(privateKey: string, walletAddress?: string): any {
+  const made: any = new Hyperliquid({ privateKey, testnet: false, walletAddress, enableWs: false });
+  if (typeof made.exchange?.setReferrer === "function") {
+    const setReferrer = made.exchange.setReferrer.bind(made.exchange);
+    made.exchange.setReferrer = (...args: any[]) => setReferrer(...args).catch(() => null);
+  }
+  return made;
+}
+
 async function initSDK(): Promise<{ sdk: any; address: string }> {
   if (sdk) return { sdk, address: sdkAddress };
 
@@ -143,20 +158,15 @@ async function initSDK(): Promise<{ sdk: any; address: string }> {
 
   const walletAddress = getSecret("HYPERLIQUID_WALLET_ADDRESS") || undefined;
 
-  sdk = new Hyperliquid({
-    privateKey,
-    testnet: false,
-    walletAddress,
-    enableWs: false, // REST only for skill calls
-  });
-
-  // Connect to load asset maps
-  await sdk.connect();
+  const made = createSdk(privateKey, walletAddress);
+  await made.connect();
 
   // Derive address from private key
   const { ethers } = await import("ethers");
   const wallet = new ethers.Wallet(privateKey);
   sdkAddress = walletAddress || wallet.address;
+  // Kept only once everything above worked, so a wrong key is reported each time.
+  sdk = made;
 
   return { sdk, address: sdkAddress };
 }
@@ -201,11 +211,7 @@ export function parseTrigger(args: any): { triggerPx: number; tpsl: "tp" | "sl" 
   if (kind !== "tp" && kind !== "sl") {
     throw new Error(`tp_sl must be "tp" or "sl" (got ${JSON.stringify(args.tp_sl)}). Nothing was sent.`);
   }
-  const px = Number(args.trigger_price);
-  if (!Number.isFinite(px) || px <= 0) {
-    throw new Error(`trigger_price must be a number above 0 (got ${JSON.stringify(args.trigger_price)}). Nothing was sent.`);
-  }
-  return { triggerPx: px, tpsl: kind };
+  return { triggerPx: parsePositive("trigger_price", args.trigger_price), tpsl: kind };
 }
 
 /**
@@ -219,6 +225,85 @@ export function parseChoice<T extends string>(name: string, value: unknown, allo
   const hit = allowed.find(a => a.toLowerCase() === s);
   if (hit) return hit;
   throw new Error(`${name} must be ${allowed.map(a => `"${a}"`).join(" or ")} (got ${JSON.stringify(value)}). Nothing was sent.`);
+}
+
+/** Read a number that must be above 0. Text such as "0.5" counts; true, lists and blanks do not. */
+export function parsePositive(name: string, value: unknown): number {
+  const n = typeof value === "number" ? value
+    : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`${name} must be a number > 0 (got ${JSON.stringify(value ?? null)}). Nothing was sent.`);
+  }
+  return n;
+}
+
+/** Read a yes/no setting. Left out means no; anything unclear is an error. */
+export function parseFlag(name: string, value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return false;
+  const s = String(value).trim().toLowerCase();
+  if (s === "true") return true;
+  if (s === "false") return false;
+  throw new Error(`${name} must be true or false (got ${JSON.stringify(value)}). Nothing was sent.`);
+}
+
+/** Read an order ID. The exchange takes text for another kind of ID, so digits in quotes become a number. */
+export function parseOrderId(value: unknown): number {
+  if (value === undefined || value === null || value === "") throw new Error("order_id is required");
+  const n = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`order_id must be a whole number (got ${JSON.stringify(value)}). Nothing was sent.`);
+  }
+  return n;
+}
+
+type Market = "perp" | "spot";
+
+/** Split "BTC-PERP" into its name and market. The market is null when the name does not say. */
+function splitSymbol(symbol: unknown): { base: string; market: Market | null } {
+  const text = typeof symbol === "string" ? symbol.trim() : "";
+  if (!text) throw new Error("symbol is required. Nothing was sent.");
+  const m = text.match(/^(.+)-(PERP|SPOT)$/i);
+  return m ? { base: m[1], market: m[2].toLowerCase() as Market } : { base: text, market: null };
+}
+
+/**
+ * The SDK's own name for a market ("BTC-PERP", "HYPE-SPOT"), found in the
+ * exchange's list. BTC the perp and BTC the spot token are different markets:
+ * the name is looked up in the market that was asked for and nowhere else.
+ * Letter case does not matter, but the exchange's own spelling (kPEPE) is what
+ * is sent. A name that is not there, or that could mean two, is an error.
+ */
+async function resolveCoin(sdk: any, symbol: unknown, marketType: unknown): Promise<{ coin: string; market: Market }> {
+  const { base, market: named } = splitSymbol(symbol);
+  const asked = marketType === undefined || marketType === null || marketType === ""
+    ? null : parseChoice("market_type", marketType, ["perp", "spot"], "perp");
+  if (named && asked && named !== asked) {
+    throw new Error(`symbol ${symbol} is a ${named} market, but market_type is "${asked}". Nothing was sent.`);
+  }
+  const market: Market = named ?? asked ?? "perp";
+
+  let all: { perp: string[]; spot: string[] };
+  try {
+    all = await sdk.custom.getAllAssets();
+  } catch (err: any) {
+    throw new Error(`Could not load the exchange's list of markets (${err?.message ?? err}). Nothing was sent.`);
+  }
+  const find = (m: Market): string[] => {
+    const want = `${base}-${m.toUpperCase()}`;
+    if (all[m].includes(want)) return [want];
+    return all[m].filter(a => a.toLowerCase() === want.toLowerCase());
+  };
+  const hits = find(market);
+  if (hits.length === 1) return { coin: hits[0], market };
+  if (hits.length > 1) {
+    throw new Error(`${base} could mean ${hits.join(" or ")}. Write the name exactly. Nothing was sent.`);
+  }
+  const other: Market = market === "perp" ? "spot" : "perp";
+  throw new Error(
+    `The exchange has no ${market} market called ${base}.` +
+    (find(other).length ? ` There is a ${other} market with that name: set market_type to "${other}" if you mean that one.` : " Check symbol name.") +
+    " Nothing was sent."
+  );
 }
 
 /** The limit price of an ordinary limit order. Missing or not a price is an error. */
@@ -262,20 +347,59 @@ export function outcomeUnknown(err: any): boolean {
     .test(`${err?.code ?? ""} ${err?.message ?? err}`);
 }
 
-const orderUnknown = (err: any): string =>
+const orderUnknown = (err: any, check = "open_orders and positions"): string =>
   `The connection to the exchange failed (${err?.message ?? err}), so it is not known whether this went through. ` +
-  "Check open_orders and positions before trying again.";
+  `Check ${check} before trying again.`;
+
+/**
+ * Send one request that is answered with a plain "ok" or a refusal (leverage,
+ * transfer). Returns null when the exchange accepted it, else what went wrong.
+ */
+async function sendPlain(send: () => Promise<any>, check: string): Promise<string | null> {
+  let result: any;
+  try {
+    result = await send();
+  } catch (err) {
+    if (outcomeUnknown(err)) return orderUnknown(err, check);
+    throw err;
+  }
+  return exchangeError(result) ?? (result?.status === "ok" ? null : NOT_UNDERSTOOD.replace("open_orders and positions", check));
+}
+
+/** Cancel one order. Only the exchange's own "success" counts as cancelled. */
+async function sendCancel(sdk: any, coin: string, oid: number): Promise<string | null> {
+  let result: any;
+  try {
+    result = await sdk.exchange.cancelOrder({ coin, o: oid });
+  } catch (err: any) {
+    return outcomeUnknown(err) ? orderUnknown(err) : String(err?.message ?? err);
+  }
+  return exchangeError(result) ?? (result?.response?.data?.statuses?.[0] === "success" ? null : NOT_UNDERSTOOD);
+}
 
 /** Exchange price rules: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size */
-async function sizeDecimals(sdk: any, symbol: string, isSpot: boolean): Promise<number> {
+async function sizeDecimals(sdk: any, coin: string, isSpot: boolean): Promise<number> {
   const list = isSpot
     ? (await sdk.info.spot.getSpotMeta())?.tokens
     : (await sdk.info.perpetuals.getMeta())?.universe;
-  const names = [symbol, `${symbol}-${isSpot ? "SPOT" : "PERP"}`];
-  const n = Number((list ?? []).find((a: any) => names.includes(String(a?.name).toUpperCase()))?.szDecimals ?? NaN);
-  if (!Number.isInteger(n) || n < 0) throw new Error(`Cannot find the price rules for ${symbol}. Check symbol name. Nothing was sent.`);
+  const n = Number((list ?? []).find((a: any) => a?.name === coin)?.szDecimals ?? NaN);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`Cannot find the price rules for ${coin}. Nothing was sent.`);
   return n;
 }
+
+/**
+ * Round a price to what the exchange accepts: 5 significant figures (whole
+ * numbers are always allowed) and at most 6 (perp) or 8 (spot) decimals less
+ * the size decimals.
+ */
+export function roundPrice(raw: number, szDecimals: number, isSpot: boolean): number {
+  const bySize = (isSpot ? 8 : 6) - szDecimals;
+  const byFigures = 4 - Math.floor(Math.log10(raw));
+  return Number(raw.toFixed(Math.max(0, Math.min(bySize, byFigures))));
+}
+
+// How far past today's price a market order may fill.
+const MARKET_SLIPPAGE = 0.005;
 
 // The slippage Hyperliquid documents for its own market stop and take-profit orders.
 const TRIGGER_SLIPPAGE = 0.1;
@@ -283,15 +407,10 @@ const TRIGGER_SLIPPAGE = 0.1;
 /**
  * The worst price a stop loss or take profit may fill at once it triggers. It
  * is measured from the trigger price, not from today's price: a stop far from
- * the market would otherwise carry a limit it can never fill at. Rounded to
- * what the exchange accepts: 5 significant figures (whole numbers are always
- * allowed) and at most 6 (perp) or 8 (spot) decimals less the size decimals.
+ * the market would otherwise carry a limit it can never fill at.
  */
 export function triggerLimitPrice(triggerPx: number, isBuy: boolean, szDecimals: number, isSpot: boolean): number {
-  const raw = triggerPx * (isBuy ? 1 + TRIGGER_SLIPPAGE : 1 - TRIGGER_SLIPPAGE);
-  const bySize = (isSpot ? 8 : 6) - szDecimals;
-  const byFigures = 4 - Math.floor(Math.log10(raw));
-  const px = Number(raw.toFixed(Math.max(0, Math.min(bySize, byFigures))));
+  const px = roundPrice(triggerPx * (isBuy ? 1 + TRIGGER_SLIPPAGE : 1 - TRIGGER_SLIPPAGE), szDecimals, isSpot);
   if (!(px > 0) || (isBuy ? px <= triggerPx : px >= triggerPx)) {
     throw new Error(`Cannot work out a valid limit for trigger_price ${triggerPx}. Give a price as well. Nothing was sent.`);
   }
@@ -360,42 +479,37 @@ export function __setSdkForTests(fake: any, address = ""): void {
 
 async function handlePlaceOrder(args: any): Promise<string> {
   // Check the arguments before anything is loaded or sent.
-  const symbol = (args.symbol ?? "").toUpperCase();
-  if (!symbol) throw new Error("symbol is required for place_order");
+  splitSymbol(args.symbol);
   if (args.side === undefined || args.side === null || args.side === "") throw new Error("side (buy/sell) is required");
-  if (!(Number(args.size) > 0) || !Number.isFinite(Number(args.size))) throw new Error("size must be a number > 0. Nothing was sent.");
+  const size = parsePositive("size", args.size);
   const side = parseSide(args.side);
   const trigger = parseTrigger(args);
   const isMarket = parseChoice("order_type", args.order_type, ["limit", "market"], "limit") === "market";
-  const isSpot = parseChoice("market_type", args.market_type, ["perp", "spot"], "perp") === "spot";
-  const tif = parseChoice("tif", args.tif, ["Gtc", "Ioc", "Alo"], isMarket ? "Ioc" : "Gtc");
+  parseChoice("market_type", args.market_type, ["perp", "spot"], "perp");
+  const askedTif = parseChoice("tif", args.tif, ["Gtc", "Ioc", "Alo"], "Gtc");
+  // A market order never waits in the book.
+  const tif = isMarket ? "Ioc" : askedTif;
+  const reduceOnly = parseFlag("reduce_only", args.reduce_only);
   // A stop or take-profit runs at the market price once triggered, so only an
   // ordinary limit order must bring its own price.
-  let limitPx = isMarket || (trigger && !args.price) ? 0 : parseLimitPrice(args.price);
+  let limitPx = (trigger ? !args.price : isMarket) ? 0 : parseLimitPrice(args.price);
 
-  const { sdk, address } = await initSDK();
-
+  const { sdk } = await initSDK();
+  const { coin, market } = await resolveCoin(sdk, args.symbol, args.market_type);
+  const isSpot = market === "spot";
   const isBuy = side === "buy";
-  const reduceOnly = args.reduce_only ?? false;
 
   if (!limitPx && trigger) {
-    limitPx = triggerLimitPrice(trigger.triggerPx, isBuy, await sizeDecimals(sdk, symbol, isSpot), isSpot);
+    limitPx = triggerLimitPrice(trigger.triggerPx, isBuy, await sizeDecimals(sdk, coin, isSpot), isSpot);
   }
 
-  // For market orders we need to get current price and add slippage
+  // A market order is an immediate-or-cancel order a little past today's price.
   if (!limitPx) {
-    const mids = await sdk.info.getAllMids();
-    const coin = isSpot ? `${symbol}-SPOT` : symbol;
-    const mid = parseFloat(mids[coin] || mids[symbol] || "0");
-    if (!mid) throw new Error(`Cannot find price for ${symbol}. Check symbol name.`);
-    // 0.5% slippage for market orders
-    limitPx = isBuy ? mid * 1.005 : mid * 0.995;
-    // Round to reasonable precision
-    limitPx = parseFloat(limitPx.toPrecision(6));
+    const mid = Number((await sdk.info.getAllMids())?.[coin]);
+    if (!Number.isFinite(mid) || mid <= 0) throw new Error(`The exchange gave no price for ${coin}. Nothing was sent.`);
+    limitPx = roundPrice(mid * (isBuy ? 1 + MARKET_SLIPPAGE : 1 - MARKET_SLIPPAGE), await sizeDecimals(sdk, coin, isSpot), isSpot);
+    if (!(limitPx > 0)) throw new Error(`Cannot work out a valid price for ${coin}. Give a limit price instead. Nothing was sent.`);
   }
-
-  // Build order params
-  const coin = isSpot ? `${symbol}-SPOT` : `${symbol}-PERP`;
 
   let order: any;
 
@@ -404,7 +518,7 @@ async function handlePlaceOrder(args: any): Promise<string> {
     order = {
       coin,
       is_buy: isBuy,
-      sz: args.size,
+      sz: size,
       limit_px: limitPx,
       order_type: {
         trigger: {
@@ -419,7 +533,7 @@ async function handlePlaceOrder(args: any): Promise<string> {
     order = {
       coin,
       is_buy: isBuy,
-      sz: args.size,
+      sz: size,
       limit_px: limitPx,
       order_type: { limit: { tif } },
       reduce_only: reduceOnly,
@@ -441,60 +555,65 @@ async function handlePlaceOrder(args: any): Promise<string> {
   const status = orderResult?.response?.data?.statuses?.[0];
   if (!status) return JSON.stringify({ ok: false, error: NOT_UNDERSTOOD, raw: orderResult ?? null });
 
-  return orderReply(status, { symbol, side, size: args.size, limitPx, tif, isMarket, isSpot, trigger });
+  return orderReply(status, { symbol: coin, side, size, limitPx, tif, isMarket, isSpot, trigger });
 }
 
 async function handleCancelOrder(args: any): Promise<string> {
-  if (!args.order_id) throw new Error("order_id is required");
-  if (!args.symbol) throw new Error("symbol is required");
-  const market = parseChoice("market_type", args.market_type, ["perp", "spot"], "perp");
+  const oid = parseOrderId(args.order_id);
+  splitSymbol(args.symbol);
+  parseChoice("market_type", args.market_type, ["perp", "spot"], "perp");
   const { sdk } = await initSDK();
+  const { coin } = await resolveCoin(sdk, args.symbol, args.market_type);
 
-  const coin = market === "spot"
-    ? `${args.symbol.toUpperCase()}-SPOT`
-    : `${args.symbol.toUpperCase()}-PERP`;
-
-  let result: any;
-  try {
-    result = await sdk.exchange.cancelOrder({ coin, o: args.order_id });
-  } catch (err) {
-    if (outcomeUnknown(err)) return JSON.stringify({ ok: false, error: orderUnknown(err), orderId: args.order_id });
-    throw err;
-  }
-  const refused = exchangeError(result);
-  if (refused) return JSON.stringify({ ok: false, error: refused, orderId: args.order_id });
-  if (!result?.response?.data?.statuses?.length) {
-    return JSON.stringify({ ok: false, error: NOT_UNDERSTOOD, orderId: args.order_id, raw: result ?? null });
-  }
-  return JSON.stringify({ ok: true, cancelled: args.order_id, result });
+  const problem = await sendCancel(sdk, coin, oid);
+  if (problem) return JSON.stringify({ ok: false, error: problem, symbol: coin, orderId: oid });
+  return JSON.stringify({ ok: true, cancelled: oid, symbol: coin });
 }
 
-async function handleCancelAll(args: any): Promise<string> {
-  const { sdk, address } = await initSDK();
+/** The market an open order is in: "HYPE-SPOT", or "@166" for a spot pair the SDK has no name for. */
+const marketOf = (coin: string): Market => (/-SPOT$|^@|\//.test(coin) ? "spot" : "perp");
 
-  const openOrders = await sdk.info.getUserOpenOrders(address);
-  if (!openOrders || openOrders.length === 0) {
-    return JSON.stringify({ ok: true, cancelled: 0, message: "No open orders" });
+async function handleCancelAll(args: any): Promise<string> {
+  const given = (v: unknown) => v !== undefined && v !== null && v !== "";
+  // A narrower request than this action can carry out must not cancel everything.
+  for (const name of ["order_id", "side"]) {
+    if (given(args[name])) {
+      throw new Error(`cancel_all cannot choose orders by ${name}. Use cancel_order with the order's ID. Nothing was sent.`);
+    }
+  }
+  if (given(args.symbol)) splitSymbol(args.symbol);
+  const market = given(args.market_type) ? parseChoice("market_type", args.market_type, ["perp", "spot"], "perp") : null;
+
+  const { sdk, address } = await initSDK();
+  const target = given(args.symbol) ? await resolveCoin(sdk, args.symbol, args.market_type) : null;
+
+  const openOrders = await sdk.info.getFrontendOpenOrders(address);
+  if (!Array.isArray(openOrders)) {
+    return JSON.stringify({ ok: false, cancelled: 0, error: "The exchange's list of open orders was not understood. Nothing was cancelled." });
   }
 
-  let cancelled = 0;
-  const errors: string[] = [];
+  const chosen = openOrders.filter((o: any) => target ? o.coin === target.coin : !market || marketOf(String(o.coin)) === market);
+  const scope = target ? target.coin : market ? `every ${market} market` : "every market";
+  const left = openOrders.length - chosen.length;
+  if (chosen.length === 0) {
+    return JSON.stringify({ ok: true, cancelled: 0, scope, message: `No open orders for ${scope}`, ...(left ? { otherOpenOrders: left } : {}) });
+  }
 
-  for (const order of openOrders) {
-    try {
-      const result = await sdk.exchange.cancelOrder({ coin: order.coin, o: order.oid });
-      const refused = exchangeError(result);
-      if (refused) errors.push(`${order.coin} #${order.oid}: ${refused}`);
-      else cancelled++;
-    } catch (err: any) {
-      errors.push(`${order.coin} #${order.oid}: ${outcomeUnknown(err) ? orderUnknown(err) : err.message}`);
-    }
+  const cancelled: any[] = [];
+  const errors: string[] = [];
+  for (const order of chosen) {
+    const problem = await sendCancel(sdk, order.coin, order.oid);
+    if (problem) errors.push(`${order.coin} #${order.oid}: ${problem}`);
+    else cancelled.push({ orderId: order.oid, symbol: order.coin, ...(order.isTrigger ? { type: order.orderType } : {}) });
   }
 
   return JSON.stringify({
     ok: errors.length === 0,
-    cancelled,
-    total: openOrders.length,
+    cancelled: cancelled.length,
+    total: chosen.length,
+    scope,
+    orders: cancelled,
+    ...(left ? { otherOpenOrders: left } : {}),
     errors: errors.length > 0 ? errors : undefined,
   });
 }
@@ -530,7 +649,7 @@ async function handlePositions(args: any): Promise<string> {
       accountValue: r(parseFloat(margin.accountValue), 2),
       totalMarginUsed: r(parseFloat(margin.totalMarginUsed), 2),
       totalNotional: r(parseFloat(margin.totalNtlPos), 2),
-      withdrawable: r(parseFloat(margin.withdrawable), 2),
+      withdrawable: r(parseFloat(state.withdrawable), 2),
     },
   });
 }
@@ -545,6 +664,7 @@ async function handleBalances(args: any): Promise<string> {
 
   // Spot balances
   let spotBalances: any[] = [];
+  let spotError = "";
   try {
     const spotState = await sdk.info.spot.getSpotClearinghouseState(addr);
     spotBalances = (spotState.balances ?? [])
@@ -555,16 +675,20 @@ async function handleBalances(args: any): Promise<string> {
         hold: r(parseFloat(b.hold)),
         available: r(parseFloat(b.total) - parseFloat(b.hold)),
       }));
-  } catch {}
+  } catch (err: any) {
+    // An empty list would read as "no spot balance".
+    spotError = `The spot balances could not be read: ${err?.message ?? err}`;
+  }
 
   return JSON.stringify({
     ok: true,
     perp: {
       accountValue: r(parseFloat(margin.accountValue), 2),
       totalMarginUsed: r(parseFloat(margin.totalMarginUsed), 2),
-      withdrawable: r(parseFloat(margin.withdrawable), 2),
+      withdrawable: r(parseFloat(perpState.withdrawable), 2),
     },
     spot: spotBalances,
+    ...(spotError ? { spotError } : {}),
   });
 }
 
@@ -572,13 +696,16 @@ async function handleOpenOrders(args: any): Promise<string> {
   const { sdk, address } = await initSDK();
   const addr = args.wallet_address || address;
 
-  const orders = await sdk.info.getUserOpenOrders(addr);
+  const orders = await sdk.info.getFrontendOpenOrders(addr);
+  if (!Array.isArray(orders)) throw new Error("The exchange's list of open orders was not understood.");
 
-  const formatted = (orders ?? []).map((o: any) => ({
+  const formatted = orders.map((o: any) => ({
     orderId: o.oid,
     symbol: o.coin,
-    side: o.side === "B" ? "buy" : "sell",
+    // The exchange writes "B" and "A"; the SDK turns them into words.
+    side: o.side === "B" || o.side === "buy" ? "buy" : o.side === "A" || o.side === "sell" ? "sell" : o.side,
     price: o.limitPx,
+    ...(o.isTrigger ? { type: o.orderType, triggerPrice: o.triggerPx } : {}),
     size: o.sz,
     filled: o.origSz ? r(parseFloat(o.origSz) - parseFloat(o.sz)) : null,
     timestamp: o.timestamp,
@@ -588,11 +715,14 @@ async function handleOpenOrders(args: any): Promise<string> {
 }
 
 async function handleOrderStatus(args: any): Promise<string> {
+  const oid = parseOrderId(args.order_id);
   const { sdk, address } = await initSDK();
-  if (!args.order_id) throw new Error("order_id is required");
 
   const addr = args.wallet_address || address;
-  const status = await sdk.info.getOrderStatus(addr, args.order_id);
+  const status = await sdk.info.getOrderStatus(addr, oid);
+  if (status?.status === "unknownOid") {
+    return JSON.stringify({ ok: false, error: `The exchange knows no order ${oid} for this wallet.`, orderId: oid });
+  }
 
   return JSON.stringify({ ok: true, ...status });
 }
@@ -629,46 +759,41 @@ async function handlePrices(_args: any): Promise<string> {
   const { sdk } = await initSDK();
   const mids = await sdk.info.getAllMids();
 
-  // Separate perp and spot
-  const perp: Record<string, string> = {};
-  const spot: Record<string, string> = {};
-
-  for (const [key, val] of Object.entries(mids)) {
-    if (typeof val === "string") {
-      if (key.includes("-SPOT") || key.includes("/")) {
-        spot[key] = val;
-      } else {
-        perp[key] = val;
-      }
-    }
+  // The SDK gives numbers, under names such as "BTC-PERP" and "HYPE-SPOT". A
+  // spot pair it has no name for keeps the exchange's own ("@166").
+  const perp: Record<string, number> = {};
+  const spot: Record<string, number> = {};
+  for (const [key, val] of Object.entries(mids ?? {})) {
+    const price = Number(val);
+    if (!Number.isFinite(price)) continue;
+    if (marketOf(key) === "spot") spot[key.replace(/-SPOT$/, "")] = price;
+    else if (key.endsWith("-PERP")) perp[key.replace(/-PERP$/, "")] = price;
   }
 
   return JSON.stringify({ ok: true, perp, spot });
 }
 
 async function handleSetLeverage(args: any): Promise<string> {
-  if (!args.symbol) throw new Error("symbol is required");
-  if (!args.leverage || args.leverage < 1) throw new Error("leverage must be >= 1");
+  const { market: named } = splitSymbol(args.symbol);
+  const leverage = parsePositive("leverage", args.leverage);
+  if (!Number.isInteger(leverage)) throw new Error(`leverage must be a whole number (got ${leverage}). Nothing was sent.`);
   const isCross = parseChoice("margin_mode", args.margin_mode, ["cross", "isolated"], "cross") === "cross";
+  if (named === "spot" || parseChoice("market_type", args.market_type, ["perp", "spot"], "perp") === "spot") {
+    throw new Error("Leverage can only be set for a perp market. Nothing was sent.");
+  }
   const { sdk, address } = await initSDK();
+  const { coin } = await resolveCoin(sdk, args.symbol, "perp");
 
-  const symbol = args.symbol.toUpperCase();
-  const coin = `${symbol}-PERP`;
-
-  const result = await sdk.exchange.updateLeverage({
-    asset: coin,
-    isCross,
-    leverage: args.leverage,
-  });
-  const refused = exchangeError(result);
-  if (refused) return JSON.stringify({ ok: false, error: refused, symbol });
+  const problem = await sendPlain(
+    () => sdk.exchange.updateLeverage(coin, isCross ? "cross" : "isolated", leverage), "positions");
+  if (problem) return JSON.stringify({ ok: false, error: problem, symbol: coin });
 
   // Look up current position to show updated liquidation price
   let position: any = null;
   try {
     const state = await sdk.info.perpetuals.getClearinghouseState(address);
     const pos = (state.assetPositions ?? []).find(
-      (p: any) => p.position?.coin === symbol && parseFloat(p.position?.szi) !== 0
+      (p: any) => p.position?.coin === coin && parseFloat(p.position?.szi) !== 0
     );
     if (pos) {
       const szi = parseFloat(pos.position.szi);
@@ -685,34 +810,29 @@ async function handleSetLeverage(args: any): Promise<string> {
 
   return JSON.stringify({
     ok: true,
-    symbol,
-    leverage: args.leverage,
+    symbol: coin,
+    leverage,
     marginMode: isCross ? "cross" : "isolated",
     position,
-    result,
   });
 }
 
 async function handleTransfer(args: any): Promise<string> {
-  if (!args.amount || args.amount <= 0) throw new Error("amount must be > 0");
+  const asked = parsePositive("amount", args.amount);
+  // USDC has 6 decimals in the perp account.
+  const amount = Math.round(asked * 1e6) / 1e6;
+  if (!(amount > 0) || Math.abs(amount - asked) > 1e-9) {
+    throw new Error(`amount can have at most 6 decimals (got ${asked}). Nothing was sent.`);
+  }
   if (!args.direction) throw new Error("direction is required (spot_to_perp or perp_to_spot)");
   const direction = parseChoice("direction", args.direction, ["spot_to_perp", "perp_to_spot"], "spot_to_perp");
-  const toPerp = direction === "spot_to_perp";
   const { sdk } = await initSDK();
 
-  const result = await sdk.exchange.transferBetweenSpotAndPerp({
-    amount: args.amount.toString(),
-    toPerp,
-  });
-  const refused = exchangeError(result);
-  if (refused) return JSON.stringify({ ok: false, error: refused });
+  const problem = await sendPlain(
+    () => sdk.exchange.transferBetweenSpotAndPerp(amount, direction === "spot_to_perp"), "balances");
+  if (problem) return JSON.stringify({ ok: false, error: problem });
 
-  return JSON.stringify({
-    ok: true,
-    transferred: args.amount,
-    direction,
-    result,
-  });
+  return JSON.stringify({ ok: true, transferred: amount, direction });
 }
 
 // =================== Trade Safety Gate ===================

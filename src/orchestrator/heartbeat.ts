@@ -11,6 +11,7 @@ import { getDb } from "../db.js";
 import { listJobs, getJob } from "./heartbeatStore.js";
 import { checkSafe } from "../security/safetySpine.js";
 import { auditLogger } from "../security/auditLog.js";
+import { checkLLMQuota } from "../security/quotaTracker.js";
 
 /* ────────── Triage log ────────── */
 
@@ -250,7 +251,37 @@ function parseCron(cron: string): ParsedSchedule {
   if (value < 1) throw new Error(`Invalid cron format "${cron}": the number must be 1 or more.`);
   const unit = match[2].toLowerCase();
   const multipliers: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000 };
-  return { intervalMs: value * multipliers[unit] };
+  const intervalMs = value * multipliers[unit];
+  if (!Number.isSafeInteger(intervalMs)) throw new Error(`Invalid cron format "${cron}": the number is too large.`);
+  return { intervalMs };
+}
+
+// The longest delay a Node timer can hold, about 24.8 days. Node runs a timer
+// set for longer after 1 ms instead, over and over.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Call `run` every `intervalMs`, however long that is. Returns the function that stops it. */
+export function repeatEvery(intervalMs: number, run: () => void): () => void {
+  if (intervalMs <= MAX_TIMER_MS) {
+    const timer = setInterval(run, intervalMs);
+    timer.unref();
+    return () => clearInterval(timer);
+  }
+  let left = intervalMs;
+  let timer: NodeJS.Timeout;
+  const wait = () => {
+    const step = Math.min(left, MAX_TIMER_MS);
+    timer = setTimeout(() => {
+      left -= step;
+      const due = left <= 0;
+      if (due) left = intervalMs;
+      wait();
+      if (due) run();
+    }, step);
+    timer.unref();
+  };
+  wait();
+  return () => clearTimeout(timer);
 }
 
 /**
@@ -310,7 +341,13 @@ async function triageSmartJob(job: HeartbeatJob, apiKey: string): Promise<Triage
     }
   ];
 
-  const result = await callLLM({ messages }, apiKey);
+  // The look before deciding is a model call like any other: it counts towards
+  // the same hourly limit as the runs themselves.
+  const quota = checkLLMQuota("system");
+  if (!quota.allowed) {
+    throw new Error(`the hourly limit on model calls for scheduled jobs is used up. Try again in about ${Math.ceil(quota.resetInMs / 60_000)} minute(s).`);
+  }
+  const result = await callLLM({ messages }, apiKey, undefined, { sessionId: `heartbeat-${job.name}`, channel: "heartbeat" });
 
   // Half a decision is none: it must not be taken for a prompt to act on.
   if (result.truncated) {
@@ -359,13 +396,14 @@ export function startHeartbeat(
   getApiKey: () => string,
   onResult?: (job: HeartbeatJob, result: any) => void
 ): HeartbeatController {
-  const jobTimers = new Map<string, NodeJS.Timeout>();
+  /** For each scheduled job, the function that stops its timer. */
+  const jobTimers = new Map<string, () => void>();
   const jobDefs = new Map<string, HeartbeatJob>();
 
   function scheduleJob(job: HeartbeatJob): void {
     // Remove existing timer if present
-    const existing = jobTimers.get(job.name);
-    if (existing) clearInterval(existing);
+    jobTimers.get(job.name)?.();
+    jobTimers.delete(job.name);
 
     let schedule: ParsedSchedule;
     try {
@@ -379,7 +417,7 @@ export function startHeartbeat(
     console.log(`Heartbeat: scheduling "${job.name}" (${mode}) every ${schedule.intervalMs / 1000}s`);
 
     jobDefs.set(job.name, job);
-    const timer = setInterval(async () => {
+    jobTimers.set(job.name, repeatEvery(schedule.intervalMs, async () => {
       try {
         if (mode === "smart") {
           await executeSmartJob(job, skills, getApiKey, onResult);
@@ -389,10 +427,7 @@ export function startHeartbeat(
       } catch (err: any) {
         console.error(`Heartbeat "${job.name}" failed: ${err.message}`);
       }
-    }, schedule.intervalMs);
-
-    timer.unref();
-    jobTimers.set(job.name, timer);
+    }));
   }
 
   // Initial scheduling
@@ -413,9 +448,9 @@ export function startHeartbeat(
     },
 
     removeJob(name: string) {
-      const timer = jobTimers.get(name);
-      if (timer) {
-        clearInterval(timer);
+      const stop = jobTimers.get(name);
+      if (stop) {
+        stop();
         jobTimers.delete(name);
         jobDefs.delete(name);
         console.log(`Heartbeat: removed "${name}"`);
@@ -424,9 +459,7 @@ export function startHeartbeat(
 
     reloadAll() {
       // Stop all existing job timers
-      for (const [name, timer] of jobTimers) {
-        clearInterval(timer);
-      }
+      for (const stop of jobTimers.values()) stop();
       jobTimers.clear();
       jobDefs.clear();
 
@@ -453,7 +486,7 @@ export function startHeartbeat(
     },
 
     shutdown() {
-      for (const timer of jobTimers.values()) clearInterval(timer);
+      for (const stop of jobTimers.values()) stop();
       jobTimers.clear();
       jobDefs.clear();
       clearInterval(cronTimer);
@@ -505,6 +538,7 @@ async function executeFixedJob(
     });
   }
   console.log(`Heartbeat "${job.name}" completed: ${result.final ?? "(no output)"}`);
+  return result;
 }
 
 async function executeSmartJob(
@@ -518,7 +552,18 @@ async function executeSmartJob(
 
   // Phase 1: Triage
   console.log(`Heartbeat "${job.name}": scanning context...`);
-  const triage = await triageSmartJob(job, getApiKey());
+  let triage: TriageResult;
+  try {
+    triage = await triageSmartJob(job, getApiKey());
+  } catch (err: any) {
+    // Shown under Recent Runs and as a failure of the job, like a failed run.
+    recordRun(job.name, intervalMs, false, err.message);
+    logTriage({
+      ts: Date.now(), job: job.name, mode: "smart", acted: false,
+      reason: "the check could not be made", prompt: null, durationMs: Date.now() - startMs, error: err.message,
+    });
+    throw err;
+  }
   console.log(`Heartbeat "${job.name}" triage: act=${triage.act}, reason="${triage.reason}"`);
 
   if (!triage.act || !triage.prompt) {
@@ -533,8 +578,9 @@ async function executeSmartJob(
     });
     // No action is a successful triage outcome — clear stall state.
     recordRun(job.name, intervalMs, true);
-    onResult?.(job, { final: null, skipped: true, reason: triage.reason });
-    return;
+    const skipped = { final: null, skipped: true, reason: triage.reason };
+    onResult?.(job, skipped);
+    return skipped;
   }
 
   // Safety gate: triage LLM is instructed but not trusted. Scan the generated
@@ -561,8 +607,9 @@ async function executeSmartJob(
       prompt: triage.prompt.slice(0, 500),
       durationMs: Date.now() - startMs,
     });
-    onResult?.(job, { final: null, skipped: true, reason });
-    return;
+    const skipped = { final: null, skipped: true, reason };
+    onResult?.(job, skipped);
+    return skipped;
   }
 
   // Phase 2: Execute — prepend the original job prompt so the agent has full context,
@@ -602,4 +649,5 @@ async function executeSmartJob(
     });
   }
   console.log(`Heartbeat "${job.name}" acted: ${result.final ?? "(no output)"}`);
+  return result;
 }

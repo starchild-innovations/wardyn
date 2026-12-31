@@ -5,7 +5,7 @@
     "prompt": "You are a proactive operations monitor. Look for: unresolved user questions, recurring tool errors, sessions where the agent struggled, or anything that needs attention. Summarize findings or take corrective action using available tools.",
     "enabled": false,
     "mode": "smart",
-    "scanWindowMs": 15000
+    "scanWindowMs": 900000
   },
   {
     "name": "daily-summary",
@@ -42,7 +42,7 @@
   {
     "name": "incident-triage-agent",
     "cron": "every 15m",
-    "prompt": "You are Incident Triage Agent. Goal: detect recurring tool and automation failures early. Steps: 1) Read logs/audit.jsonl and recent logs/*.log using filesystem_skill. 2) Identify repeated failures from the last 2 hours grouped by tool and error text. 3) Produce top issues with count, firstSeen, lastSeen, and likely cause. 4) Write a machine-readable report to output/incident_triage_latest.json using filesystem_skill. 5) If any issue repeats 3+ times, mark severity high and include one concrete remediation action.",
+    "prompt": "You are Incident Triage Agent. Goal: detect recurring tool and automation failures early. The context snapshot lists the recent tool errors. Act only when the same tool fails with the same kind of error 3 or more times in it, and put those errors, word for word, in the action prompt. The action: write a report to output/incident_triage_latest.json using filesystem_skill, with the tool, the error text, the count, the likely cause and one concrete remediation step for each.",
     "enabled": false,
     "mode": "smart",
     "scanWindowMs": 7200000

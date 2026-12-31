@@ -114,10 +114,26 @@ but it always tries Ollama, which needs no key. So a prompt can reach a second p
 Wardyn's personal files are not tracked in git: `memory/SOUL.md` (the assistant's persona),
 `config/heartbeat.json` (heartbeat jobs), `config/cron_jobs.json`, `config/reminders.json` and `config/ollama.json`.
 On first boot it copies `memory/SOUL.example.md` and `config/heartbeat.example.json` into place
-(every heartbeat job starts switched off), and, when `DATA_DIR` is a folder of its own, also
+(every heartbeat job starts switched off; see [Heartbeat jobs](#heartbeat-jobs)), and, when `DATA_DIR` is a folder of its own, also
 `memory/MEMORY.md` and `memory/STRATEGIST.md`. Edit your copies freely; they stay on your machine.
 If `SOUL.md` was emptied by the Setup page of v0.1.10 or earlier, delete the empty file and restart
 to get the example back.
+
+## Heartbeat jobs
+
+A heartbeat job sends your model provider a prompt at a fixed interval. Turn jobs on, edit, add or
+delete them on the Heartbeat page (`/ui/heartbeat.html`); changes there apply at once. At each start
+Wardyn also adds the jobs in `config/heartbeat.json` whose names it has not seen. It never changes a
+job it already has from that file, and a job you delete on the page stays deleted.
+
+The interval (`every 30m`, `every 24h`) counts from when the job is saved or Wardyn starts, so a
+job set to 24 hours never runs if Wardyn restarts every day. For a fixed time of day, ask for a cron job in chat.
+
+A job in smart mode first sends the model a short summary of recent activity and asks whether
+there is anything to do. The summary holds your chats from the job's scan window (up to 200
+characters each of the last message and the last reply, and of the chat's summary) and recent tool errors.
+That check counts towards the hourly limit on model calls (`USER_QUOTA_LLM` in Settings), which all
+heartbeat and cron jobs share.
 
 ## Reminders and cron jobs
 
@@ -133,8 +149,11 @@ model provider each time it runs.
 
 The bundled Hyperliquid skill trades on the **live** exchange. With a wallet key in
 `HYPERLIQUID_PRIVATE_KEY`, it places real orders as soon as you ask in chat,
-with no separate confirmation step. A stop loss or take profit that gives no price of its own may
-fill up to 10% past its trigger price. Scheduled jobs (heartbeat and cron) cannot trade unless you
+with no separate confirmation step. A market order may fill up to 0.5% past the price at that moment,
+and a stop loss or take profit that gives no price of its own up to 10% past its trigger price.
+"Cancel all" also cancels stop losses. With the first order, cancel or leverage change after a start, the
+`hyperliquid` package Wardyn uses also sends a request of its own, signed with your key, that asks the
+exchange to set a referral code (the word `PLACEHOLDER`) on your account. Scheduled jobs (heartbeat and cron) cannot trade unless you
 set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want trading.
 
 "You" here means anyone who can write to Wardyn. In a Discord channel, or a Telegram or WhatsApp
@@ -233,7 +252,7 @@ These blocks keep nginx's default `Host: 127.0.0.1:<port>`, which Wardyn already
 # 1. Store the provider key (encrypted under KEY_PASSPHRASE)
 npm run store-key
 # 2. Configure channel tokens via /api/channels/config (stored in providers.enc)
-# 3. Heartbeat jobs: config/heartbeat.json is created from config/heartbeat.example.json on first boot (all jobs off); edit it, then restart.
+# 3. Turn on and edit heartbeat jobs on the Heartbeat page (/ui/heartbeat.html). All are off at first.
 ```
 
 ## Deploy

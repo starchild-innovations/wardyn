@@ -1,8 +1,9 @@
 import { readdirSync, readFileSync, statSync, existsSync } from "fs";
 import path from "path";
 import { paths } from "../paths.js";
+import { getDb } from "../db.js";
+import { loadSession } from "./sessionStore.js";
 
-const SESSIONS_DIR = paths.sessions();
 const LOGS_DIR = paths.logs();
 const MEMORY_DIR = paths.memory();
 
@@ -36,39 +37,31 @@ export interface LogEntry {
  * Scan recent sessions and return summaries for sessions active within the window.
  */
 function scanSessions(windowMs: number): SessionSummary[] {
-  if (!existsSync(SESSIONS_DIR)) return [];
-  const now = Date.now();
+  const rows = getDb()
+    .prepare("SELECT id FROM sessions WHERE updated_at > ? ORDER BY updated_at DESC LIMIT 50")
+    .all(Date.now() - windowMs) as { id: string }[];
   const summaries: SessionSummary[] = [];
 
-  for (const file of readdirSync(SESSIONS_DIR).filter(f => f.endsWith(".json"))) {
-    try {
-      const fp = path.join(SESSIONS_DIR, file);
-      const stat = statSync(fp);
-      if (now - stat.mtimeMs > windowMs) continue; // skip stale sessions
+  for (const { id } of rows) {
+    const session = loadSession(id);
+    if (!session || session.unreadable) continue;
+    const text = (m: { content: unknown }) => (typeof m.content === "string" ? m.content : "");
+    const userMsgs = session.messages.filter(m => m.role === "user");
+    const assistantMsgs = session.messages.filter(m => m.role === "assistant");
 
-      const session = JSON.parse(readFileSync(fp, "utf8"));
-      const messages = session.messages || [];
-
-      const userMsgs = messages.filter((m: any) => m.role === "user");
-      const assistantMsgs = messages.filter((m: any) => m.role === "assistant");
-      const hasErrors = messages.some((m: any) =>
-        m.role === "assistant" && typeof m.content === "string" && /error|failed|exception/i.test(m.content)
-      );
-
-      summaries.push({
-        id: session.id || file.replace(".json", ""),
-        userId: session.userId || "unknown",
-        messageCount: messages.length,
-        summary: session.summary || "",
-        lastActivity: session.updatedAt || stat.mtimeMs,
-        lastUserMessage: userMsgs.length > 0 ? truncate(userMsgs[userMsgs.length - 1].content, 200) : null,
-        lastAssistantMessage: assistantMsgs.length > 0 ? truncate(assistantMsgs[assistantMsgs.length - 1].content, 200) : null,
-        hasErrors
-      });
-    } catch {}
+    summaries.push({
+      id: session.id,
+      userId: session.userId || "unknown",
+      messageCount: session.messages.length,
+      summary: session.summary,
+      lastActivity: session.updatedAt,
+      lastUserMessage: userMsgs.length > 0 ? truncate(text(userMsgs[userMsgs.length - 1]), 200) : null,
+      lastAssistantMessage: assistantMsgs.length > 0 ? truncate(text(assistantMsgs[assistantMsgs.length - 1]), 200) : null,
+      hasErrors: assistantMsgs.some(m => /error|failed|exception/i.test(text(m))),
+    });
   }
 
-  return summaries.sort((a, b) => b.lastActivity - a.lastActivity);
+  return summaries;
 }
 
 /**

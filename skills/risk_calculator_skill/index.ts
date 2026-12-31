@@ -64,6 +64,7 @@ export async function execute(args: any): Promise<string> {
   const { action } = args;
 
   try {
+    args = { ...args, side: readSide(args.side) };
     switch (action) {
       case "position_size": return positionSize(args, start);
       case "risk_reward": return riskReward(args, start);
@@ -578,6 +579,15 @@ function requireInRange(value: any, name: string, min: number, max: number): num
     throw new Error(`${name} must be between ${min} and ${max}`);
   }
   return value;
+}
+
+/** "long" or "short", in any letter case; buy and sell mean the same. Left out means long. Anything else is an error. */
+function readSide(side: unknown): "long" | "short" {
+  if (side === undefined || side === null || side === "") return "long";
+  const s = typeof side === "string" ? side.trim().toLowerCase() : "";
+  if (s === "long" || s === "buy") return "long";
+  if (s === "short" || s === "sell") return "short";
+  throw new Error(`side must be "long" or "short" (got ${JSON.stringify(side)})`);
 }
 
 /** Side-aware SL/TP validation */

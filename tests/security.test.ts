@@ -451,38 +451,37 @@ async function run() {
     assert.throws(() => hl.parseTrigger({ trigger_price: -1, tp_sl: "sl" }), /trigger_price must be/);
   });
 
-  // A stand-in exchange: records what would be sent and answers with `reply`.
-  const sent: any[] = [];
-  let reply: any = null;
-  const resting = { status: "ok", response: { type: "order", data: { statuses: [{ resting: { oid: 1 } }] } } };
-  hl.__setSdkForTests({
-    info: {
-      getAllMids: async () => ({ BTC: "100000" }),
-      getUserOpenOrders: async () => [{ coin: "BTC-PERP", oid: 5 }, { coin: "ETH-PERP", oid: 6 }],
-      perpetuals: { getMeta: async () => ({ universe: [{ name: "BTC-PERP", szDecimals: 5 }, { name: "DOGE-PERP", szDecimals: 0 }] }) },
-      spot: { getSpotMeta: async () => ({ tokens: [{ name: "HYPE-SPOT", szDecimals: 2 }] }) },
-    },
-    exchange: {
-      placeOrder: async (o: any) => { sent.push({ kind: "order", ...o }); if (reply instanceof Error) throw reply; return reply; },
-      cancelOrder: async (o: any) => { sent.push({ kind: "cancel", ...o }); if (reply instanceof Error) throw reply; return typeof reply === "function" ? reply(o) : reply; },
-    },
-  }, "0xstub");
-  const place = async (args: any, r: any = resting) => {
-    sent.length = 0; reply = r;
+  // The real SDK, with its HTTP layer answered here (tests/hyperliquidStub.ts):
+  // `sent` holds the orders and cancels as they would go to the exchange.
+  const { stubExchange, connectionLost, httpError } = await import("./hyperliquidStub.js");
+  const ex = stubExchange();
+  hl.__setSdkForTests(ex.sdk, "0xstub");
+  const BTC = 0, ETH = 1, DOGE = 2, HYPE = 3, KPEPE = 4, HYPE_SPOT = 10107;
+  const orderReply = (status: any) => ({ status: "ok", response: { type: "order", data: { statuses: [status] } } });
+  const cancelReply = (status: any) => ({ status: "ok", response: { type: "cancel", data: { statuses: [status] } } });
+  const resting = orderReply({ resting: { oid: 1 } });
+  /** Run one action. `sent` is the list of actions that went to the exchange. */
+  const run = async (args: any, reply?: any) => {
+    ex.sent.length = 0;
+    if (reply !== undefined) ex.reply = reply;
     let out: any;
-    try { out = JSON.parse(await hl.execute({ action: "place_order", symbol: "BTC", size: 0.01, price: 99000, ...args })); }
+    try { out = JSON.parse(await hl.execute(args)); }
     catch (err: any) { out = { threw: err.message }; }
-    return { out, sent: [...sent] };
+    return { out, sent: ex.sent.map(x => x.action) };
+  };
+  const place = async (args: any, r: any = resting) => {
+    const { out, sent } = await run({ action: "place_order", symbol: "BTC", size: 0.01, price: 99000, ...args }, r);
+    return { out, sent: sent.flatMap(a => a.orders) };
   };
 
   await test("an upper-case or 'long' side goes out as a buy", async () => {
     for (const side of ["BUY", "Buy", "long"]) {
       const r = await place({ side });
       assert.strictEqual(r.sent.length, 1, side);
-      assert.strictEqual(r.sent[0].is_buy, true, side);
+      assert.strictEqual(r.sent[0].b, true, side);
       assert.strictEqual(r.out.side, "buy", side);
     }
-    assert.strictEqual((await place({ side: "SELL" })).sent[0].is_buy, false);
+    assert.strictEqual((await place({ side: "SELL" })).sent[0].b, false);
   });
 
   await test("a side that is not understood sends nothing", async () => {
@@ -496,8 +495,8 @@ async function run() {
     assert.match(r.out.threw, /needs tp_sl/);
     assert.strictEqual(r.sent.length, 0);
     const ok = await place({ side: "sell", trigger_price: 60000, tp_sl: "sl" });
-    assert.strictEqual(ok.sent[0].order_type.trigger.tpsl, "sl");
-    assert.strictEqual(ok.sent[0].reduce_only, true);
+    assert.strictEqual(ok.sent[0].t.trigger.tpsl, "sl");
+    assert.strictEqual(ok.sent[0].r, true);
   });
 
   await test("a stop or take-profit without a price takes its limit from the trigger, not from today's price", async () => {
@@ -508,38 +507,47 @@ async function run() {
     ] as const) {
       for (const order_type of [undefined, "market"]) {
         const o = (await place({ side, tp_sl, trigger_price, order_type, price: undefined })).sent[0];
-        assert.deepStrictEqual([o.limit_px, o.order_type.trigger, o.is_buy, o.reduce_only],
-          [limit, { isMarket: true, triggerPx: String(trigger_price), tpsl: tp_sl }, side === "buy", true], `${side} ${tp_sl}`);
+        assert.deepStrictEqual([o.p, o.t.trigger, o.b, o.r],
+          [String(limit), { isMarket: true, triggerPx: String(trigger_price), tpsl: tp_sl }, side === "buy", true], `${side} ${tp_sl}`);
       }
     }
     // A price that was given stays as given.
-    assert.strictEqual((await place({ side: "sell", tp_sl: "sl", trigger_price: 90000, price: 89000 })).sent[0].limit_px, 89000);
+    for (const order_type of [undefined, "market"]) {
+      assert.strictEqual((await place({ side: "sell", tp_sl: "sl", trigger_price: 90000, price: 89000, order_type })).sent[0].p, "89000");
+    }
     // 5 significant figures, and no more decimals than the coin allows.
-    assert.strictEqual((await place({ symbol: "DOGE", side: "sell", tp_sl: "sl", trigger_price: 0.12345, price: undefined })).sent[0].limit_px, 0.11111);
-    assert.strictEqual((await place({ symbol: "HYPE", market_type: "spot", side: "buy", tp_sl: "sl", trigger_price: 25.123, price: undefined })).sent[0].limit_px, 27.635);
+    assert.strictEqual((await place({ symbol: "DOGE", side: "sell", tp_sl: "sl", trigger_price: 0.12345, price: undefined })).sent[0].p, "0.11111");
+    assert.strictEqual((await place({ symbol: "HYPE", market_type: "spot", side: "buy", tp_sl: "sl", trigger_price: 25.123, price: undefined })).sent[0].p, "27.635");
     assert.strictEqual(hl.triggerLimitPrice(1234.5, false, 5, false), 1111);
     assert.strictEqual(hl.triggerLimitPrice(123456, true, 5, false), 135802);
     assert.throws(() => hl.triggerLimitPrice(0.000001, false, 0, false), /Nothing was sent/);
     const unknown = await place({ symbol: "NOPE", side: "sell", tp_sl: "sl", trigger_price: 5, price: undefined });
-    assert.match(unknown.out.threw, /price rules for NOPE.*Nothing was sent/);
+    assert.match(unknown.out.threw, /no perp market called NOPE.*Nothing was sent/);
     assert.strictEqual(unknown.sent.length, 0);
   });
 
   await test("an order or cancel whose connection fails says it is not known whether it went through", async () => {
-    const lost: any = Object.assign(new Error("No response received from the server"), { code: "NETWORK_ERROR" });
-    for (const err of [lost, new Error("timeout of 10000ms exceeded"), new Error("read ECONNRESET"), Object.assign(new Error("Bad gateway"), { code: 502 })]) {
+    const lost = connectionLost();
+    for (const err of [lost, httpError(502, "Bad gateway"), httpError(504)]) {
       const r = await place({ side: "buy" }, err);
       assert.strictEqual(r.out.ok, false, err.message);
       assert.match(r.out.error, /not known whether this went through\. Check open_orders and positions before trying again/, err.message);
     }
-    reply = lost;
-    const cancel = JSON.parse(await hl.execute({ action: "cancel_order", symbol: "BTC", order_id: 1 }));
+    const cancel = (await run({ action: "cancel_order", symbol: "BTC", order_id: 1 }, lost)).out;
     assert.match(cancel.error, /not known whether this went through/);
-    const all = JSON.parse(await hl.execute({ action: "cancel_all" }));
+    ex.info.frontendOpenOrders = [{ coin: "BTC", oid: 5, side: "B", limitPx: "1.0", sz: "1.0" }];
+    const all = (await run({ action: "cancel_all" }, lost)).out;
     assert.strictEqual(all.cancelled, 0);
     assert.match(all.errors[0], /not known whether this went through/);
+    for (const args of [{ action: "set_leverage", symbol: "BTC", leverage: 5 }, { action: "transfer", amount: 5, direction: "spot_to_perp" }]) {
+      const r = (await run(args, lost)).out;
+      assert.strictEqual(r.ok, false);
+      assert.match(r.error, /not known whether this went through\. Check (positions|balances) before trying again/);
+    }
     // An error from before anything was sent is still a plain error.
-    assert.strictEqual((await place({ side: "buy" }, new Error("floatToWire causes rounding"))).out.threw, "floatToWire causes rounding");
+    const early = await place({ side: "buy", price: 1.0000000001 });
+    assert.match(early.out.threw, /causes rounding/);
+    assert.strictEqual(early.sent.length, 0);
   });
 
   await test("the reply names a stop loss or take profit and its trigger, and says it is waiting", async () => {
@@ -554,7 +562,7 @@ async function run() {
   });
 
   await test("a partly filled order is called partly filled, with both sizes", async () => {
-    const filled = (totalSz?: string) => ({ status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 7, totalSz, avgPx: "100010" } }] } } });
+    const filled = (totalSz?: string) => orderReply({ filled: { oid: 7, totalSz, avgPx: "100010" } });
     const market = (r: any, more = {}) => place({ side: "buy", size: 1, order_type: "market", price: undefined, ...more }, r);
     const part = (await market(filled("0.3"))).out;
     assert.deepStrictEqual([part.ok, part.status, part.type, part.requestedSize, part.filledSize, part.unfilledSize, part.avgPrice],
@@ -578,14 +586,14 @@ async function run() {
         assert.strictEqual(r.sent.length, 0);
       }
     }
-    assert.strictEqual((await place({ side: "buy", price: "98000" })).sent[0].limit_px, 98000);
+    assert.strictEqual((await place({ side: "buy", price: "98000" })).sent[0].p, "98000");
   });
 
   await test("order, market and time-in-force words are read in any letter case, or refused", async () => {
     const market = (await place({ side: "buy", order_type: "MARKET", price: undefined })).sent[0];
-    assert.deepStrictEqual([market.limit_px, market.order_type], [100500, { limit: { tif: "Ioc" } }]);
-    const spot = (await place({ side: "buy", market_type: "Spot", tif: "alo" })).sent[0];
-    assert.deepStrictEqual([spot.coin, spot.order_type], ["BTC-SPOT", { limit: { tif: "Alo" } }]);
+    assert.deepStrictEqual([market.a, market.p, market.t], [BTC, "100500", { limit: { tif: "Ioc" } }]);
+    const spot = (await place({ symbol: "HYPE", price: 25, side: "buy", market_type: "Spot", tif: "alo" })).sent[0];
+    assert.deepStrictEqual([spot.a, spot.t], [HYPE_SPOT, { limit: { tif: "Alo" } }]);
     for (const bad of [{ order_type: "stop" }, { order_type: 1 }, { market_type: "futures" }, { tif: "day" }, { size: "lots" }]) {
       const r = await place({ side: "buy", ...bad });
       assert.ok(r.out.threw, JSON.stringify(bad));
@@ -603,28 +611,208 @@ async function run() {
     for (const odd of [{}, null, { status: "ok" }, { status: "ok", response: { data: { statuses: [] } } }]) {
       const r = await place({ side: "buy" }, odd);
       assert.strictEqual(r.out.ok, false, JSON.stringify(odd));
-      assert.match(r.out.error, /not understood/);
+      assert.match(r.out.error, /not known whether this went through/);
     }
     const perOrder = await place({ side: "buy" }, { status: "ok", response: { data: { statuses: [{ error: "Price too far" }] } } });
     assert.deepStrictEqual(perOrder.out, { ok: false, error: "Price too far" });
     assert.strictEqual((await place({ side: "buy" })).out.ok, true);
   });
 
-  await test("a cancel the exchange refuses is not reported as ok", async () => {
-    const cancel = async (r: any) => { sent.length = 0; reply = r; return JSON.parse(await hl.execute({ action: "cancel_order", symbol: "BTC", order_id: 123 })); };
-    assert.strictEqual((await cancel({ status: "err", response: "User or API Wallet does not exist." })).ok, false);
-    assert.strictEqual((await cancel({ status: "ok", response: { type: "cancel", data: { statuses: [{ error: "Order was never placed, already canceled, or filled." }] } } })).ok, false);
-    assert.strictEqual((await cancel({})).ok, false);
-    assert.strictEqual((await cancel({ status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } })).ok, true);
+  await test("a cancel counts only when the exchange says success", async () => {
+    const cancel = async (r: any) => (await run({ action: "cancel_order", symbol: "BTC", order_id: 123 }, r)).out;
+    assert.match((await cancel({ status: "err", response: "User or API Wallet does not exist." })).error, /does not exist/);
+    assert.match((await cancel(cancelReply({ error: "Order was never placed, already canceled, or filled." }))).error, /never placed/);
+    for (const odd of [{}, { status: "ok" }, { status: "ok", response: { type: "default" } }, cancelReply("waiting"), cancelReply({}), null]) {
+      const r = await cancel(odd);
+      assert.strictEqual(r.ok, false, JSON.stringify(odd));
+      assert.match(r.error, /not known whether this went through/, JSON.stringify(odd));
+    }
+    assert.deepStrictEqual(await cancel(cancelReply("success")), { ok: true, cancelled: 123, symbol: "BTC-PERP" });
+    // An ID in quotes is the same ID; anything else is refused before it is sent.
+    assert.deepStrictEqual((await run({ action: "cancel_order", symbol: "btc", order_id: "123" })).sent[0].cancels, [{ a: BTC, o: 123 }]);
+    for (const order_id of ["0x12", 1.5, true, -3, {}]) {
+      const r = await run({ action: "cancel_order", symbol: "BTC", order_id });
+      assert.match(r.out.threw, /order_id must be/, String(order_id));
+      assert.strictEqual(r.sent.length, 0);
+    }
+  });
 
-    sent.length = 0;
-    reply = (o: any) => o.o === 5
-      ? { status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } }
-      : { status: "err", response: "refused" };
-    const all = JSON.parse(await hl.execute({ action: "cancel_all" }));
-    assert.strictEqual(all.cancelled, 1);
-    assert.strictEqual(all.ok, false);
-    assert.strictEqual(all.errors.length, 1);
+  // Open orders as the exchange lists them: perps, a spot order, a stop loss,
+  // and a spot pair the SDK has no name for.
+  const open = (coin: string, oid: number, more = {}) =>
+    ({ coin, oid, side: "A", limitPx: "10.0", sz: "1.5", origSz: "2.0", timestamp: 1, isTrigger: false, orderType: "Limit", triggerPx: "0.0", ...more });
+  const book = [
+    open("BTC", 5, { side: "B" }), open("ETH", 6), open("BTC", 7, { isTrigger: true, orderType: "Stop Market", triggerPx: "90000.0", reduceOnly: true }),
+    open("HYPE", 8), open("@107", 9), open("@166", 10),
+  ];
+
+  await test("cancel_all with a symbol cancels only that symbol, in the market that was meant", async () => {
+    ex.info.frontendOpenOrders = book;
+    const all = (args: any, r: any = cancelReply("success")) => run({ action: "cancel_all", ...args }, r);
+    const ids = (r: any) => r.sent.flatMap((a: any) => a.cancels.map((c: any) => [c.a, c.o]));
+    for (const symbol of ["BTC", "btc", "BTC-PERP", " Btc "]) {
+      const r = await all({ symbol });
+      assert.deepStrictEqual(ids(r), [[BTC, 5], [BTC, 7]], symbol);
+      assert.deepStrictEqual([r.out.ok, r.out.cancelled, r.out.total, r.out.scope, r.out.otherOpenOrders], [true, 2, 2, "BTC-PERP", 4]);
+      assert.deepStrictEqual(r.out.orders[1], { orderId: 7, symbol: "BTC-PERP", type: "Stop Market" }, "a stop loss is named as one");
+    }
+    assert.deepStrictEqual(ids(await all({ symbol: "HYPE" })), [[HYPE, 8]], "the perp, as everywhere else");
+    assert.deepStrictEqual(ids(await all({ symbol: "HYPE", market_type: "spot" })), [[HYPE_SPOT, 9]]);
+    assert.deepStrictEqual(ids(await all({ symbol: "HYPE-SPOT" })), [[HYPE_SPOT, 9]]);
+    assert.deepStrictEqual(ids(await all({ market_type: "perp" })), [[BTC, 5], [ETH, 6], [BTC, 7], [HYPE, 8]]);
+    // A coin with no open orders, and names that are not a market: nothing is cancelled.
+    const none = await all({ symbol: "DOGE" });
+    assert.deepStrictEqual([none.out.ok, none.out.cancelled, none.sent.length], [true, 0, 0]);
+    for (const args of [{ symbol: "NOPE" }, { symbol: "BTC", market_type: "spot" }, { symbol: "BTC-PERP", market_type: "spot" }, { symbol: 5 },
+      { symbol: ["BTC"] }, { market_type: "futures" }, { side: "buy" }, { order_id: 5 }]) {
+      const r = await all(args);
+      assert.match(r.out.threw, /Nothing was sent/, JSON.stringify(args));
+      assert.strictEqual(r.sent.length, 0, JSON.stringify(args));
+    }
+  });
+
+  await test("cancel_all without a symbol tries every order and reports each one it could not cancel", async () => {
+    ex.info.frontendOpenOrders = book;
+    const { out, sent } = await run({ action: "cancel_all", symbol: "" }, (a: any) =>
+      a.cancels[0].o === 6 ? { status: "err", response: "refused" } : a.cancels[0].o === 7 ? { status: "ok", response: { type: "default" } } : cancelReply("success"));
+    assert.deepStrictEqual(sent.flatMap(a => a.cancels.map((c: any) => c.o)), [5, 6, 7, 8, 9]);
+    assert.deepStrictEqual([out.ok, out.cancelled, out.total], [false, 3, 6]);
+    assert.match(out.errors[0], /ETH-PERP #6: refused/);
+    assert.match(out.errors[1], /BTC-PERP #7: .*not known whether/);
+    assert.match(out.errors[2], /@166 #10: Unknown asset/);
+    // A list that is not a list is not "no open orders".
+    ex.info.frontendOpenOrders = { error: "x" };
+    assert.strictEqual((await run({ action: "cancel_all" })).out.ok, false);
+    ex.info.frontendOpenOrders = [];
+    assert.deepStrictEqual((await run({ action: "cancel_all" })).out, { ok: true, cancelled: 0, scope: "every market", message: "No open orders for every market" });
+  });
+
+  await test("open_orders gives the real side, and names a stop loss and its trigger", async () => {
+    ex.info.frontendOpenOrders = book;
+    const { orders, count } = (await run({ action: "open_orders" })).out;
+    assert.strictEqual(count, 6);
+    assert.deepStrictEqual(orders[0], { orderId: 5, symbol: "BTC-PERP", side: "buy", price: 10, size: 1.5, filled: 0.5, timestamp: 1 });
+    assert.deepStrictEqual([orders[2].side, orders[2].type, orders[2].triggerPrice], ["sell", "Stop Market", 90000]);
+    // Every name in the list can be used to cancel, save the pair the SDK does not know.
+    for (const o of orders.slice(0, 5)) {
+      const r = await run({ action: "cancel_order", symbol: o.symbol, order_id: o.orderId }, cancelReply("success"));
+      assert.strictEqual(r.out.ok, true, o.symbol);
+      assert.strictEqual(r.sent[0].cancels[0].o, o.orderId);
+    }
+  });
+
+  await test("a market order goes out at today's price of that market, within half a percent", async () => {
+    const market = async (args: any) => (await place({ order_type: "market", price: undefined, ...args })).sent[0];
+    const wire = (a: number, b: boolean, p: string, s: string, r = false) => ({ a, b, p, s, r, t: { limit: { tif: "Ioc" } } });
+    assert.deepStrictEqual(await market({ side: "buy" }), wire(BTC, true, "100500", "0.01"));
+    assert.deepStrictEqual(await market({ side: "sell", reduce_only: true }), wire(BTC, false, "99500", "0.01", true));
+    // At most 5 significant figures: 4012.35 plus 0.5% is 4032.41.
+    assert.deepStrictEqual(await market({ symbol: "ETH", side: "buy", size: "0.5" }), wire(ETH, true, "4032.4", "0.5"));
+    assert.deepStrictEqual(await market({ symbol: "DOGE", side: "sell", size: 100 }), wire(DOGE, false, "0.12283", "100"));
+    // HYPE the perp and HYPE the spot token have prices and numbers of their own.
+    assert.deepStrictEqual(await market({ symbol: "HYPE", side: "buy", size: 1 }), wire(HYPE, true, "25.627", "1"));
+    assert.deepStrictEqual(await market({ symbol: "hype", side: "buy", size: 1, market_type: "spot" }), wire(HYPE_SPOT, true, "25.249", "1"));
+    // The exchange spells it kPEPE.
+    assert.deepStrictEqual(await market({ symbol: "KPEPE", side: "buy", size: 1000 }), wire(KPEPE, true, "0.012407", "1000"));
+    // A market order does not stay in the book, whatever tif says.
+    assert.deepStrictEqual((await market({ side: "buy", tif: "Gtc" })).t, { limit: { tif: "Ioc" } });
+    const spotOnly = await place({ symbol: "PURR", side: "buy", order_type: "market", price: undefined });
+    assert.match(spotOnly.out.threw, /no perp market called PURR\. There is a spot market with that name/);
+    assert.strictEqual(spotOnly.sent.length, 0);
+    ex.info.allMids = { ETH: "4000.0" };
+    const noPrice = await place({ side: "buy", order_type: "market", price: undefined });
+    delete ex.info.allMids;
+    assert.match(noPrice.out.threw, /gave no price for BTC-PERP\. Nothing was sent/);
+    assert.strictEqual(noPrice.sent.length, 0);
+  });
+
+  await test("size, reduce_only and trigger price are read exactly, or refused", async () => {
+    assert.strictEqual((await place({ side: "buy", size: "0.010" })).sent[0].s, "0.01");
+    assert.strictEqual((await place({ side: "sell", reduce_only: "true" })).sent[0].r, true);
+    assert.strictEqual((await place({ side: "sell", reduce_only: "false" })).sent[0].r, false);
+    for (const bad of [{ size: true }, { size: [1] }, { size: 0 }, { size: -1 }, { size: "" }, { size: Infinity }, { reduce_only: "maybe" }, { reduce_only: 1 },
+      { trigger_price: true, tp_sl: "sl" }]) {
+      const r = await place({ side: "buy", ...bad });
+      assert.match(r.out.threw, /must be .*Nothing was sent/, JSON.stringify(bad));
+      assert.strictEqual(r.sent.length, 0, JSON.stringify(bad));
+    }
+  });
+
+  await test("set_leverage sends the coin, mode and number that were asked for", async () => {
+    const plain = { status: "ok", response: { type: "default" } };
+    const lev = (args: any, r: any = plain) => run({ action: "set_leverage", symbol: "ETH", leverage: 10, ...args }, r);
+    ex.info.clearinghouseState = { assetPositions: [{ type: "oneWay", position: { coin: "ETH", szi: "-0.5", entryPx: "4000.0", liquidationPx: "5000.0", marginUsed: "100.0", unrealizedPnl: "1.0" } }], marginSummary: {}, withdrawable: "0.0" };
+    const cross = await lev({});
+    assert.deepStrictEqual(cross.sent, [{ type: "updateLeverage", asset: ETH, isCross: true, leverage: 10 }]);
+    assert.deepStrictEqual([cross.out.ok, cross.out.symbol, cross.out.leverage, cross.out.position.side, cross.out.position.liquidationPrice], [true, "ETH-PERP", 10, "short", 5000]);
+    delete ex.info.clearinghouseState;
+    assert.deepStrictEqual((await lev({ symbol: "BTC-PERP", margin_mode: "Isolated", leverage: "3" })).sent, [{ type: "updateLeverage", asset: BTC, isCross: false, leverage: 3 }]);
+    for (const bad of [{ symbol: "NOPE" }, { leverage: 2.5 }, { leverage: 0 }, { leverage: true }, { symbol: "HYPE-SPOT" }, { symbol: "HYPE", market_type: "spot" }]) {
+      const r = await lev(bad);
+      assert.match(r.out.threw, /Nothing was sent/, JSON.stringify(bad));
+      assert.strictEqual(r.sent.length, 0, JSON.stringify(bad));
+    }
+    assert.match((await lev({}, { status: "err", response: "Invalid leverage value" })).out.error, /Invalid leverage/);
+    assert.match((await lev({}, {})).out.error, /not known whether this went through\. Check positions/);
+  });
+
+  await test("a transfer sends the amount and direction that were asked for", async () => {
+    const plain = { status: "ok", response: { type: "default" } };
+    const move = (args: any, r: any = plain) => run({ action: "transfer", amount: 100, direction: "spot_to_perp", ...args }, r);
+    const there = await move({});
+    assert.deepStrictEqual([there.sent.length, there.sent[0].type, there.sent[0].amount, there.sent[0].toPerp], [1, "usdClassTransfer", "100", true]);
+    assert.deepStrictEqual(there.out, { ok: true, transferred: 100, direction: "spot_to_perp" });
+    const back = await move({ amount: "12.345678", direction: "perp_to_spot" });
+    assert.deepStrictEqual([back.sent[0].amount, back.sent[0].toPerp], ["12.345678", false]);
+    for (const bad of [{ amount: 0.0000001 }, { amount: 1.23456789 }, { amount: true }, { amount: -5 }, { amount: undefined }, { direction: undefined }, { direction: "perp" }]) {
+      const r = await move(bad);
+      assert.ok(r.out.threw, JSON.stringify(bad));
+      assert.strictEqual(r.sent.length, 0, JSON.stringify(bad));
+    }
+    assert.match((await move({}, { status: "err", response: "Insufficient balance" })).out.error, /Insufficient balance/);
+    assert.match((await move({}, {})).out.error, /not known whether this went through\. Check balances/);
+  });
+
+  await test("prices, balances and order status are read as the SDK gives them", async () => {
+    const prices = (await run({ action: "prices" })).out;
+    assert.deepStrictEqual([prices.perp.BTC, prices.perp.HYPE, prices.spot.HYPE, prices.spot.PURR, prices.spot["@166"]], [100000, 25.5, 25.123, 0.21, 119.6]);
+    assert.strictEqual(Object.keys(prices.perp).length, 5);
+    ex.info.clearinghouseState = { assetPositions: [], marginSummary: { accountValue: "50.0", totalMarginUsed: "10.0", totalNtlPos: "20.0" }, withdrawable: "40.0" };
+    ex.info.spotClearinghouseState = { balances: [{ coin: "USDC", token: 0, total: "7.5", hold: "2.5" }] };
+    const balances = (await run({ action: "balances" })).out;
+    assert.strictEqual(balances.perp.withdrawable, 40);
+    assert.deepStrictEqual(balances.spot, [{ coin: "USDC-SPOT", total: 7.5, hold: 2.5, available: 5 }]);
+    assert.strictEqual((await run({ action: "positions" })).out.account.withdrawable, 40);
+    ex.info.spotClearinghouseState = connectionLost();
+    assert.match((await run({ action: "balances" })).out.spotError, /could not be read/);
+    delete ex.info.clearinghouseState; delete ex.info.spotClearinghouseState;
+    ex.info.orderStatus = { status: "unknownOid" };
+    assert.strictEqual((await run({ action: "order_status", order_id: "77" })).out.ok, false);
+    assert.strictEqual(ex.asked.at(-1).oid, 77);
+    ex.info.orderStatus = { status: "order", order: { order: { coin: "BTC", side: "B", oid: 77 }, status: "filled" } };
+    const known = (await run({ action: "order_status", order_id: 77 })).out;
+    assert.deepStrictEqual([known.ok, known.order.status, known.order.order.coin], [true, "filled", "BTC-PERP"]);
+  });
+
+  await test("a lost connection on the first order does not stop Wardyn", async () => {
+    // With its first order the SDK sends a "set referrer" request and does not
+    // wait for it; the failure of that request used to end the process.
+    const first = stubExchange();
+    first.referrerFails = true;
+    first.reply = connectionLost();
+    hl.__setSdkForTests(first.sdk, "0xstub");
+    const loose: any[] = [];
+    const note = (err: any) => loose.push(err);
+    process.on("unhandledRejection", note);
+    try {
+      assert.match(JSON.parse(await hl.execute({ action: "place_order", symbol: "BTC", side: "buy", size: 1, price: 5 })).error, /not known whether/);
+      await new Promise(ok => setTimeout(ok, 50));
+      assert.strictEqual(first.referrals.length, 1);
+      assert.deepStrictEqual(loose, []);
+    } finally {
+      process.off("unhandledRejection", note);
+      hl.__setSdkForTests(ex.sdk, "0xstub");
+    }
   });
 
   // ========== Skills that start other programs or fetch pages ==========

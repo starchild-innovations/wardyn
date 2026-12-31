@@ -616,6 +616,46 @@ async function run() {
       assert.match(String(await next("0 9 * * 8")), /out of bounds/);
     });
 
+    await test("when the clocks go back, a job for a fixed hour runs once and an hourly job keeps its pace", async () => {
+      const at = async (schedule: string, timezone: string, nextRun: string, times: string[]) => {
+        fsMod.mkdirSync(path.dirname(cronFile), { recursive: true });
+        fsMod.writeFileSync(cronFile, JSON.stringify({ jobs: [{ id: "a", name: "dst", schedule, timezone, taskType: "message", message: "x", active: true, createdAt: nextRun, lastRun: null, nextRun, runCount: 0 }] }));
+        const ran: string[] = [];
+        for (const t of times) if ((await cron.checkDueJobs(Date.parse(t))).length) ran.push(t);
+        return { ran, next: JSON.parse(fsMod.readFileSync(cronFile, "utf8")).jobs[0].nextRun };
+      };
+      // New York, 7 November 2027: 1:00 to 2:00 happens twice, from 05:00 and from 06:00 UTC.
+      const ny = "America/New_York";
+      const night = ["2027-11-07T05:00:10Z", "2027-11-07T05:30:10Z", "2027-11-07T06:00:10Z", "2027-11-07T06:30:10Z", "2027-11-07T07:00:10Z"];
+      const once = await at("30 1 * * *", ny, "2027-11-07T05:30:00.000Z", night);
+      assert.deepStrictEqual(once, { ran: [night[1]], next: "2027-11-08T06:30:00.000Z" });
+      const twoMinutes = await at("0,30 1 * * *", ny, "2027-11-07T05:00:00.000Z", night);
+      assert.deepStrictEqual(twoMinutes, { ran: night.slice(0, 2), next: "2027-11-08T06:00:00.000Z" });
+      assert.strictEqual((await at("30 * * * *", ny, "2027-11-07T05:30:00.000Z", night)).ran.length, 2, "every hour stays every hour");
+      // A half-hour change (Lord Howe Island, 4 April 2027: 1:30 to 2:00 happens twice).
+      const howe = await at("45 1 * * *", "Australia/Lord_Howe", "2027-04-03T14:45:00.000Z", ["2027-04-03T14:45:10Z", "2027-04-03T15:15:10Z"]);
+      assert.deepStrictEqual(howe, { ran: ["2027-04-03T14:45:10Z"], next: "2027-04-04T15:15:00.000Z" });
+      // An ordinary night, and the night the clocks go forward.
+      assert.strictEqual((await at("30 1 * * *", ny, "2027-06-01T05:30:00.000Z", ["2027-06-01T05:30:10Z"])).next, "2027-06-02T05:30:00.000Z");
+      assert.strictEqual((await at("30 1 * * *", ny, "2027-03-13T06:30:00.000Z", ["2027-03-13T06:30:10Z"])).next, "2027-03-14T06:30:00.000Z");
+      fsMod.rmSync(cronFile);
+    });
+
+    await test("the risk calculator reads long, short, buy and sell in any letter case, or refuses", async () => {
+      const risk = await import("../skills/risk_calculator_skill/index.js");
+      const calc = async (args: any) => JSON.parse(await risk.execute({ entryPrice: 100, ...args }));
+      const liq = async (side: unknown) => calc({ action: "liquidation", leverage: 10, side });
+      const long = (await liq("long")).liquidationPrice, short = (await liq("short")).liquidationPrice;
+      assert.ok(long < 100 && short > 100);
+      for (const side of ["LONG", "Long", "buy", "BUY", undefined, ""]) assert.strictEqual((await liq(side)).liquidationPrice, long, String(side));
+      for (const side of ["SHORT", "sell", " Sell "]) assert.strictEqual((await liq(side)).liquidationPrice, short, side);
+      for (const side of ["up", 1, true]) assert.match((await liq(side)).error, /side must be/, String(side));
+      // A stop above the entry of a long is refused however the side is written.
+      for (const side of ["LONG", "buy"]) {
+        assert.match((await calc({ action: "risk_reward", side, stopLoss: 110, takeProfit: 90 })).error, /For long: stopLoss must be below/, side);
+      }
+    });
+
     await test("a cron job for a skill that is not installed is refused; a new skill is known at once", async () => {
       const dir = path.join(tmp, "dist", "skills");
       fsMod.mkdirSync(path.join(dir, "real_skill"), { recursive: true });
@@ -674,11 +714,11 @@ async function run() {
 
     await test("a scheduled job cannot trade unless it is allowed to, and its failure does not stop the next job", async () => {
       clear();
-      const sent: any[] = [];
-      hl.__setSdkForTests({
-        info: { getAllMids: async () => ({ BTC: "100" }) },
-        exchange: { placeOrder: async (o: any) => { sent.push(o); return { status: "ok", response: { data: { statuses: [{ resting: { oid: 1 } }] } } }; } },
-      }, "0xstub");
+      const { stubExchange } = await import("./hyperliquidStub.js");
+      const exchange = stubExchange();
+      exchange.reply = { status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 1, totalSz: "1.0", avgPx: "100000.0" } }] } } };
+      const { sent } = exchange;
+      hl.__setSdkForTests(exchange.sdk, "0xstub");
       // A stand-in model that runs exactly the tool call it is asked for.
       const llm = http.createServer((q, r) => {
         let b = ""; q.on("data", d => b += d); q.on("end", () => {
@@ -732,10 +772,134 @@ async function run() {
       assert.deepStrictEqual(periods, [60_000]);
     });
 
+    await test("a heartbeat job set to run after more than 24.8 days waits that long", async () => {
+      const { repeatEvery } = await import("../src/orchestrator/heartbeat.js");
+      const HOUR = 60 * MIN;
+      const real = { setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval, clearTimeout: globalThis.clearTimeout };
+      // A clock that jumps from timer to timer.
+      let now = 0;
+      let waiting: { at: number; fn: () => void } | null = null;
+      const g = globalThis as any;
+      g.setTimeout = (fn: () => void, ms: number) => { assert.ok(ms <= 2 ** 31 - 1, `timer of ${ms} ms`); waiting = { at: now + ms, fn }; return { unref() {} }; };
+      g.setInterval = () => { throw new Error("an interval cannot be this long"); };
+      g.clearTimeout = () => { waiting = null; };
+      const tick = () => { const t = waiting!; waiting = null; now = t.at; t.fn(); };
+      const ran: number[] = [];
+      try {
+        const stop = repeatEvery(720 * HOUR, () => ran.push(now / HOUR));
+        while (now < 2160 * HOUR) tick();
+        assert.deepStrictEqual(ran, [720, 1440, 2160]);
+        stop();
+        assert.strictEqual(waiting, null, "nothing is left waiting once it is stopped");
+      } finally { Object.assign(g, real); }
+      // And with real timers, a job saved by an earlier version does not run at once.
+      let asked = 0;
+      const saved = { name: "monthly", cron: "every 720h", prompt: "x", mode: "smart" as const };
+      const ctrl = startHeartbeat([saved], [], () => { asked++; throw new Error("asked"); });
+      try { await new Promise(ok => setTimeout(ok, 100)); } finally { ctrl.shutdown(); }
+      assert.strictEqual(asked, 0);
+    });
+
+    await test("Trigger Now returns the reply or the reason, and the check counts towards the hourly limit", async () => {
+      const store = await import("../src/orchestrator/heartbeatStore.js");
+      const { createSession, saveSession } = await import("../src/orchestrator/sessionStore.js");
+      const calls: any[] = [];
+      let triage: any = { act: false, reason: "all quiet", prompt: null };
+      const llm = http.createServer((q, r) => {
+        let b = ""; q.on("data", d => b += d); q.on("end", () => {
+          const body = JSON.parse(b); calls.push(body);
+          const content = /heartbeat triage system/.test(body.messages[0].content) ? JSON.stringify(triage) : "the report";
+          r.setHeader("content-type", "application/json"); r.end(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }));
+        });
+      });
+      await new Promise<void>(ok => llm.listen(0, "127.0.0.1", () => ok()));
+      const saved = { ...process.env };
+      Object.assign(process.env, { LLM_PROVIDER: "ollama", LLM_FALLBACK_ORDER: "ollama", OLLAMA_URL: `http://127.0.0.1:${(llm.address() as any).port}` });
+      const ctrl = startHeartbeat([], [], () => "ollama-local");
+      const used = () => (getDb().prepare("SELECT COUNT(*) n FROM quota_events WHERE user_id = 'system' AND kind = 'llm'").get() as any).n;
+      try {
+        store.createJob({ name: "r86-fixed", cron: "every 24h", prompt: "report", enabled: false });
+        store.createJob({ name: "r86-smart", cron: "every 24h", prompt: "watch", mode: "smart", enabled: false });
+        assert.strictEqual((await ctrl.triggerJob("r86-fixed")).final, "the report");
+
+        // The look before deciding sees the chats, which are kept in the database.
+        const chat = createSession("r86-chat", "me");
+        chat.messages.push({ role: "user", content: "where is my r86 invoice?", ts: Date.now() });
+        saveSession(chat);
+        let before = used(); calls.length = 0;
+        const quiet = await ctrl.triggerJob("r86-smart");
+        assert.deepStrictEqual([quiet.skipped, quiet.reason], [true, "all quiet"]);
+        assert.match(calls[0].messages[1].content, /r86-chat[\s\S]*where is my r86 invoice\?/);
+        assert.strictEqual(used(), before + 1);
+        triage = { act: true, reason: "a question is open", prompt: "answer it" };
+        before = used();
+        assert.strictEqual((await ctrl.triggerJob("r86-smart")).final, "the report");
+        assert.strictEqual(used(), before + 2);
+        const gateway = fsMod.readFileSync(path.join(home, "src", "Gateway.ts"), "utf8");
+        assert.match(gateway, /result\?\.skipped \? `Nothing was done: \$\{result\.reason\}`/);
+
+        // The limit is used up: no model call, and Recent Runs says why.
+        const fill = getDb().prepare("INSERT INTO quota_events (user_id, kind, ts) VALUES ('system', 'llm', ?)");
+        for (let i = 0; i < 100; i++) fill.run(Date.now());
+        calls.length = 0;
+        await assert.rejects(ctrl.triggerJob("r86-smart"), /hourly limit on model calls/);
+        assert.strictEqual(calls.length, 0);
+        assert.match(runs().at(-1).error, /hourly limit on model calls/);
+      } finally {
+        ctrl.shutdown();
+        getDb().prepare("DELETE FROM quota_events WHERE user_id = 'system'").run();
+        getDb().prepare("DELETE FROM sessions WHERE id = 'r86-chat'").run();
+        store.deleteJob("r86-fixed"); store.deleteJob("r86-smart");
+        for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+        Object.assign(process.env, saved);
+        await new Promise(ok => llm.close(() => ok(null)));
+      }
+    });
+
+    await test("the example jobs can be scheduled, and one deleted on the page is not added again", async () => {
+      const store = await import("../src/orchestrator/heartbeatStore.js");
+      const { scheduleError } = await import("../src/orchestrator/heartbeat.js");
+      const { paths } = await import("../src/paths.js");
+      const example = fsMod.readFileSync(path.join(home, "config", "heartbeat.example.json"), "utf8");
+      for (const j of JSON.parse(example)) {
+        assert.strictEqual(scheduleError(j.cron), null, j.name);
+        assert.strictEqual(j.enabled, false, j.name);
+        // The file skill cannot open logs/, so no job may be told to read it.
+        assert.doesNotMatch(j.prompt, /logs\//, j.name);
+      }
+      const file = paths.config("heartbeat.json");
+      assert.ok(path.resolve(file).startsWith(path.resolve(process.env.DATA_DIR!)), "this test writes only in its own data folder");
+      const old = fsMod.existsSync(file) ? fsMod.readFileSync(file) : null;
+      const list = (jobs: unknown) => { fsMod.mkdirSync(path.dirname(file), { recursive: true }); fsMod.writeFileSync(file, JSON.stringify(jobs)); return store.seedFromJson(); };
+      const job = (name: string, prompt = "p") => ({ name, cron: "every 1h", prompt, enabled: false });
+      try {
+        assert.strictEqual(list([job("r86-a"), job("r86-b")]), 2);
+        store.updateJob("r86-a", { prompt: "mine" });
+        assert.strictEqual(store.deleteJob("r86-b"), true);
+        assert.strictEqual(store.deleteJob("r86-b"), false);
+        assert.strictEqual(list([job("r86-a", "changed"), job("r86-b"), job("r86-c")]), 1, "only the new one");
+        assert.strictEqual(store.getJob("r86-a")!.prompt, "mine");
+        assert.strictEqual(store.getJob("r86-b"), null);
+        // Made again on the page, it is an ordinary job.
+        store.createJob(job("r86-b", "again"));
+        assert.strictEqual(list([job("r86-b")]), 0);
+        assert.strictEqual(store.getJob("r86-b")!.prompt, "again");
+        const warn = console.warn;
+        const said: string[] = [];
+        console.warn = (m: string) => { said.push(m); };
+        try { assert.strictEqual(list({ jobs: [] }), 0); } finally { console.warn = warn; }
+        assert.match(said[0], /heartbeat\.json was not read/);
+      } finally {
+        for (const n of ["r86-a", "r86-b", "r86-c"]) store.deleteJob(n);
+        getDb().prepare("DELETE FROM heartbeat_deleted WHERE name LIKE 'r86-%'").run();
+        if (old) fsMod.writeFileSync(file, old); else fsMod.rmSync(file, { force: true });
+      }
+    });
+
     await test("a job schedule the scheduler cannot read is refused when the job is saved", async () => {
       const { scheduleError } = await import("../src/orchestrator/heartbeat.js");
       for (const ok of ["every 30m", "every 1h", "EVERY 45 s"]) assert.strictEqual(scheduleError(ok), null, ok);
-      for (const bad of ["0 9 * * *", "not a cron", "every 0m", "every 5m ", "", 30, null]) {
+      for (const bad of ["0 9 * * *", "not a cron", "every 0m", "every 5m ", "every 99999999999999999h", "", 30, null]) {
         assert.match(String(scheduleError(bad)), /cron/i, JSON.stringify(bad));
       }
       // Both the create and the edit route check it before saving.
