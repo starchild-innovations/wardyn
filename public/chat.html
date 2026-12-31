@@ -11,9 +11,6 @@
 
     /* Chat toolbar (below navbar) */
     .chat-toolbar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap; }
-    .toggle-group { display: flex; background: #1e2d4a; border-radius: 6px; overflow: hidden; }
-    .toggle-btn { padding: 6px 14px; border: none; background: none; color: #64748b; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
-    .toggle-btn.active { background: var(--accent); color: #fff; }
     .new-session-btn { padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--text-muted); font-size: 12px; cursor: pointer; text-decoration: none; }
     .new-session-btn:hover { background: #2d3a52; color: var(--text); }
     .header-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
@@ -103,10 +100,6 @@
   </nav>
 
   <div class="chat-toolbar">
-    <div class="toggle-group">
-      <button class="toggle-btn active" id="btnWs">WebSocket</button>
-      <button class="toggle-btn" id="btnHttp">HTTP</button>
-    </div>
     <button class="new-session-btn" id="newSessionBtn">New Session</button>
     <div class="header-right">
       <span class="provider-tag" id="providerTag"></span>
@@ -146,11 +139,10 @@
 
 <script>
 // --- State ---
-let mode = 'ws';
 let ws = null;
 let sending = false;
+let unanswered = null; // the message a reply is awaited for: { text, typed, files, at }
 let currentSessionId = localStorage.getItem('nexus_ws_session') || null;
-let httpSessionId = localStorage.getItem('nexus_http_session') || null;
 let pendingFiles = []; // { file: File, uploaded?: { id, name, mimeType, path, size } }
 let historyRestored = false;
 
@@ -163,7 +155,6 @@ const RECONNECT_MAX_MS = 30000;
 
 function persistSession() {
   if (currentSessionId) localStorage.setItem('nexus_ws_session', currentSessionId);
-  if (httpSessionId) localStorage.setItem('nexus_http_session', httpSessionId);
 }
 
 const msgContainer = document.getElementById('messages');
@@ -172,8 +163,6 @@ const sendBtn = document.getElementById('sendBtn');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const sessionLabel = document.getElementById('sessionLabel');
-const btnWs = document.getElementById('btnWs');
-const btnHttp = document.getElementById('btnHttp');
 const newSessionBtn = document.getElementById('newSessionBtn');
 const apiTokenInput = document.getElementById('apiToken');
 
@@ -184,7 +173,7 @@ if (!localStorage.getItem('wardyn_api_token') && localStorage.getItem('securecla
 apiTokenInput.value = localStorage.getItem('wardyn_api_token') || '';
 apiTokenInput.addEventListener('input', () => {
   localStorage.setItem('wardyn_api_token', apiTokenInput.value.trim());
-  if (mode === 'ws') reconnectWs();
+  connectWs();
 });
 
 // --- Helpers ---
@@ -197,8 +186,7 @@ function shortSession(id) {
 }
 
 function updateSessionLabel() {
-  const id = mode === 'ws' ? currentSessionId : httpSessionId;
-  sessionLabel.textContent = id ? shortSession(id) : '';
+  sessionLabel.textContent = currentSessionId ? shortSession(currentSessionId) : '';
 }
 
 function addMsg(text, cls) {
@@ -299,17 +287,70 @@ reconnectNowBtn.addEventListener('click', () => {
   connectWs();
 });
 
+// The stored chat, or null when there is none yet. Throws when the server cannot say.
+async function fetchSession(sessionId) {
+  const headers = {};
+  const token = getToken();
+  if (token) headers['x-api-token'] = token;
+  const csrf = getCsrf(); if (csrf) headers['x-csrf-token'] = csrf;
+  const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId), { headers });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const session = await res.json();
+  session.serverNow = Date.parse(res.headers.get('date')) || Date.now();
+  return session;
+}
+
+// Put text back in the message box. What was typed there since stays, below it.
+function putBack(text) {
+  if (!text) return;
+  input.value = input.value ? text + '\n' + input.value : text;
+  input.dispatchEvent(new Event('input'));
+}
+
+// The connection closed before a reply came. Wardyn stops a turn when its page
+// goes away, so say what became of the message. Nothing is sent again by itself:
+// the turn may already have done something.
+async function explainUnanswered() {
+  const lost = unanswered;
+  if (lost === null) return;
+  unanswered = null;
+  let session;
+  setDisabled(true); // until it is known what happened to the last one
+  try {
+    session = currentSessionId ? await fetchSession(currentSessionId) : null;
+  } catch {
+    setDisabled(false);
+    addMsg('The connection closed before the reply arrived, and Wardyn could not say whether it got your last message. Reload the page to see the stored chat before you send it again.', 'system');
+    return;
+  }
+  setDisabled(false);
+  const messages = session?.messages || [];
+  const at = messages.map(m => m.role).lastIndexOf('user');
+  const stored = at >= 0 ? messages[at].content || '' : '';
+  // The same words may have been sent before: only a message stored since then is this one.
+  const isNew = at >= 0 && messages[at].ts >= session.serverNow - (Date.now() - lost.at) - 2000;
+  if (!isNew || (stored !== lost.text && !stored.startsWith(lost.text + '\n\n[Attachments: '))) {
+    addMsg('The connection closed before Wardyn got your last message. It is back in the box below; press Send to try again.', 'system');
+    putBack(lost.typed);
+    if (lost.files.length) { pendingFiles = lost.files.concat(pendingFiles); renderPreviews(); }
+    return;
+  }
+  const reply = messages.slice(at + 1).filter(m => m.role === 'assistant' && m.content).pop();
+  if (reply) {
+    addMsg(reply.content, 'assistant');
+    addMsg('The connection closed while Wardyn was answering your last message. Above is what it stored.', 'system');
+  } else {
+    addMsg('The connection closed while Wardyn was working on your last message, and it stored no reply. It may already have done something: check before you send it again.', 'system');
+  }
+}
+
 // --- Restore chat history from server ---
 async function restoreHistory(sessionId) {
   if (!sessionId || historyRestored) return;
   try {
-    const headers = {};
-    const token = getToken();
-    if (token) headers['x-api-token'] = token;
-    const csrf = getCsrf(); if (csrf) headers['x-csrf-token'] = csrf;
-    const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId), { headers });
-    if (!res.ok) return;
-    const session = await res.json();
+    const session = await fetchSession(sessionId);
+    if (!session) return;
     if (session.unreadable) {
       addMsg('The earlier messages in this chat cannot be read: they were stored under a different KEY_PASSPHRASE, or are damaged. They are not overwritten. If you go on here, they are kept apart; set the old passphrase again and restart within 7 days of their last message to get them back.', 'system');
       historyRestored = true;
@@ -339,7 +380,10 @@ input.addEventListener('input', () => {
 
 // --- WebSocket ---
 function connectWs() {
-  if (ws) { ws.close(); ws = null; }
+  hideReconnectBanner(); // and stop its timers: one connection at a time
+  const previous = ws;
+  ws = null;
+  if (previous) { previous.close(); connectionLost(); }
   const token = getToken();
   const params = new URLSearchParams();
   if (currentSessionId) params.set('sessionId', currentSessionId);
@@ -352,31 +396,34 @@ function connectWs() {
   // The token travels as a hex-encoded subprotocol, not in the URL (URLs end up in logs).
   const protocols = ['wardyn'];
   if (token) protocols.push('wardyn-token.' + Array.from(new TextEncoder().encode(token), b => b.toString(16).padStart(2, '0')).join(''));
-  ws = new WebSocket(url, protocols);
+  const sock = new WebSocket(url, protocols);
+  ws = sock;
 
-  ws.onopen = () => {
+  // A connection that was replaced can still report in; only the current one counts.
+  sock.onopen = () => {
+    if (sock !== ws) return;
     setStatus('connected', 'connected');
     reconnectAttempts = 0;
     hideReconnectBanner();
   };
 
-  ws.onclose = (e) => {
+  sock.onclose = (e) => {
+    if (sock !== ws) return;
     ws = null;
+    connectionLost();
     if (e.code === 4001) {
       setStatus('error', 'unauthorized');
       // Don't auto-reconnect on auth failure
       return;
     }
     setStatus('error', 'disconnected');
-    // Auto-reconnect with backoff (only if we're in WS mode)
-    if (mode === 'ws') {
-      scheduleReconnect();
-    }
+    scheduleReconnect(); // with backoff
   };
 
-  ws.onerror = () => setStatus('error', 'connection error');
+  sock.onerror = () => { if (sock === ws) setStatus('error', 'connection error'); };
 
-  ws.onmessage = (e) => {
+  sock.onmessage = (e) => {
+    if (sock !== ws) return;
     let data;
     try { data = JSON.parse(e.data); } catch { return; }
 
@@ -388,7 +435,9 @@ function connectWs() {
         }
         updateSessionLabel();
         // Restore history from server on first connect if we have a session
-        if (!historyRestored && currentSessionId) {
+        if (unanswered !== null) {
+          explainUnanswered();
+        } else if (!historyRestored && currentSessionId) {
           restoreHistory(currentSessionId);
         }
         break;
@@ -433,139 +482,63 @@ function connectWs() {
           persistSession();
           updateSessionLabel();
         }
+        unanswered = null;
         setDisabled(false);
         break;
       case 'error':
         addMsg(data.error, 'error');
+        unanswered = null;
         setDisabled(false);
         break;
     }
   };
 }
 
-function reconnectWs() {
-  if (mode === 'ws') connectWs();
+// No reply will come over a closed connection, so do not go on waiting for one.
+function connectionLost() {
+  if (unanswered !== null) setDisabled(false);
 }
 
-function sendWs(text, attachments) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    addMsg('Not connected. Reconnecting...', 'system');
-    connectWs();
-    return;
-  }
+const isConnected = () => !!ws && ws.readyState === WebSocket.OPEN;
+
+function sayNotConnected() {
+  addMsg('Not connected to Wardyn, so nothing was sent. Your message is still in the box; press Send again when the page says "connected".', 'system');
+  if (!ws) connectWs();
+}
+
+function sendWs(text, attachments, typed, files) {
   setDisabled(true);
   if (!attachments) addMsg(text, 'user');
   const payload = { type: 'message', text };
   if (currentSessionId) payload.sessionId = currentSessionId;
   if (attachments?.length) payload.attachmentIds = attachments.map(a => a.id);
+  unanswered = { text, typed, files, at: Date.now() };
   ws.send(JSON.stringify(payload));
-}
-
-// --- HTTP ---
-async function sendHttp(text, attachments) {
-  setDisabled(true);
-  if (!attachments) addMsg(text, 'user');
-  const thinkingMsg = addMsg('Thinking...', 'thinking');
-
-  try {
-    const headers = { 'Content-Type': 'application/json' };
-    const token = getToken();
-    if (token) headers['x-api-token'] = token;
-    const csrf = getCsrf(); if (csrf) headers['x-csrf-token'] = csrf;
-
-    const body = { message: { text, from: { id: httpSessionId || 'chat-ui' } } };
-    if (attachments?.length) body.message.attachmentIds = attachments.map(a => a.id);
-
-    const res = await fetch('/webhook/telegram', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body)
-    });
-    const data = await res.json();
-
-    thinkingMsg.remove();
-
-    if (data.sessionId) {
-      httpSessionId = data.sessionId;
-      persistSession();
-      updateSessionLabel();
-    }
-
-    if (data.toolResults?.length) {
-      for (const tr of data.toolResults) {
-        if (tr.error) {
-          addMsg(`${tr.name}: Error - ${tr.error}`, 'tool');
-        } else {
-          let imgPath = null;
-          try {
-            const parsed = JSON.parse(tr.output);
-            if (parsed.path && /\.(png|jpg|jpeg|gif|webp)$/i.test(parsed.path)) {
-              imgPath = parsed.path;
-            }
-          } catch {}
-          addMsg(imgPath ? `${tr.name}: ${imgPath}` : `${tr.name}: ${tr.output.slice(0, 500)}`, 'tool');
-        }
-      }
-    }
-
-    if (data.error) {
-      addMsg(data.error, 'error');
-    } else {
-      addMsg(data.final ?? '(no response)', 'assistant');
-    }
-  } catch (err) {
-    thinkingMsg.remove();
-    addMsg('Request failed: ' + err.message, 'error');
-  }
-
-  setDisabled(false);
 }
 
 // --- New Session ---
 newSessionBtn.addEventListener('click', () => {
+  if (!isConnected()) {
+    addMsg('Not connected to Wardyn, so no new session was started. Try again when the page says "connected".', 'system');
+    if (!ws) connectWs();
+    return;
+  }
   historyRestored = false;
-  if (mode === 'ws' && ws && ws.readyState === WebSocket.OPEN) {
-    currentSessionId = null;
-    localStorage.removeItem('nexus_ws_session');
-    ws.send(JSON.stringify({ type: 'new_session' }));
-  } else {
-    httpSessionId = null;
-    localStorage.removeItem('nexus_http_session');
-    clearMessages();
-    addMsg('New session started', 'system');
-    updateSessionLabel();
-  }
+  currentSessionId = null;
+  localStorage.removeItem('nexus_ws_session');
+  ws.send(JSON.stringify({ type: 'new_session' }));
 });
-
-// --- Mode toggle ---
-function setMode(newMode) {
-  mode = newMode;
-  btnWs.classList.toggle('active', mode === 'ws');
-  btnHttp.classList.toggle('active', mode === 'http');
-
-  if (mode === 'ws') {
-    connectWs();
-  } else {
-    hideReconnectBanner();
-    if (ws) { ws.close(); ws = null; }
-    setStatus('', 'HTTP mode');
-  }
-
-  updateSessionLabel();
-  addMsg(`Switched to ${mode === 'ws' ? 'WebSocket' : 'HTTP'} mode`, 'system');
-}
-
-btnWs.addEventListener('click', () => setMode('ws'));
-btnHttp.addEventListener('click', () => setMode('http'));
 
 // --- Send ---
 async function send() {
   const text = input.value.trim();
   if ((!text && pendingFiles.length === 0) || sending) return;
+  if (!isConnected()) { sayNotConnected(); return; }
   input.value = '';
   input.style.height = 'auto';
 
   let attachments = null;
+  const files = pendingFiles;
   if (pendingFiles.length > 0) {
     try {
       setDisabled(true);
@@ -576,8 +549,17 @@ async function send() {
       const last = msgs[msgs.length - 1];
       if (last && last.textContent === 'Uploading files...') last.remove();
     } catch (err) {
+      document.querySelectorAll('.chat-msg.thinking').forEach(m => { if (m.textContent === 'Uploading files...') m.remove(); });
       addMsg('Upload failed: ' + err.message, 'error');
+      putBack(text);
       setDisabled(false);
+      return;
+    }
+    // The files are on the server now and are not sent twice.
+    if (!isConnected()) {
+      putBack(text);
+      setDisabled(false);
+      sayNotConnected();
       return;
     }
     pendingFiles = [];
@@ -586,8 +568,7 @@ async function send() {
 
   const displayText = text + (attachments?.length ? '\n[Attached: ' + attachments.map(a => a.name).join(', ') + ']' : '');
 
-  if (mode === 'ws') sendWs(text || 'Analyze the attached files', attachments);
-  else sendHttp(text || 'Analyze the attached files', attachments);
+  sendWs(text || 'Analyze the attached files', attachments, text, files);
 
   if (attachments?.length) {
     addMsg(displayText, 'user');
@@ -769,7 +750,7 @@ async function fetchProvider() {
 
 // --- Init ---
 fetchProvider();
-setMode('ws');
+connectWs();
 </script>
 </body>
 </html>

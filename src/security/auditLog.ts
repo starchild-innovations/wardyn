@@ -97,6 +97,39 @@ function hashEvent(event: AuditEvent): string {
   return createHash("sha256").update(JSON.stringify(rest)).digest("hex");
 }
 
+/**
+ * Events are read in the order they were written (rowid), never by their time:
+ * the computer's clock can be set back. A log that v0.1.18 or earlier rebuilt
+ * is linked in order of time instead, so when the written order does not check
+ * out, the order the links themselves give is tried. Only an unbroken chain
+ * through every event counts, so this cannot hide a change.
+ */
+const IN_ORDER = "ORDER BY rowid ASC";
+
+function checkChain(rows: any[], start: string): { rows: any[]; brokenLinks: number[]; lastHash: string } {
+  const written = checkRows(rows, start);
+  if (written.brokenLinks.length > 0) {
+    const linked = followLinks(rows, start);
+    if (linked) {
+      const check = checkRows(linked, start);
+      if (check.brokenLinks.length === 0) return { rows: linked, ...check };
+    }
+  }
+  return { rows, ...written };
+}
+
+/** The rows in the order their links give, or null unless that is one line through all of them. */
+function followLinks(rows: any[], start: string): any[] | null {
+  const next = new Map<string, any>();
+  for (const r of rows) {
+    if (!r.hash || !r.prev_hash || next.has(r.prev_hash)) return null;
+    next.set(r.prev_hash, r);
+  }
+  const out: any[] = [];
+  for (let r = next.get(start); r && out.length < rows.length; r = next.get(r.hash)) out.push(r);
+  return out.length === rows.length ? out : null;
+}
+
 /** Check that each row is unchanged and links to the one before it, starting from `prevHash`. */
 function checkRows(rows: any[], prevHash: string): { brokenLinks: number[]; lastHash: string } {
   const brokenLinks: number[] = [];
@@ -126,6 +159,8 @@ function checkRows(rows: any[], prevHash: string): { brokenLinks: number[]; last
 
 class AuditLogger {
   private lastHash: string = GENESIS;
+  /** The rebuild count `lastHash` belongs to. */
+  private epoch = 0;
 
   constructor() {
     this.loadLastHash();
@@ -134,9 +169,19 @@ class AuditLogger {
   private loadLastHash(): void {
     try {
       const anchor = this.anchor();
-      const row = getDb().prepare("SELECT hash FROM audit_events ORDER BY ts DESC, rowid DESC LIMIT 1").get() as any;
+      // The newest event no other one links to: the end of the chain, whatever the clock said.
+      const row = getDb().prepare(`
+        SELECT hash FROM audit_events WHERE hash IS NOT NULL
+          AND hash NOT IN (SELECT prev_hash FROM audit_events WHERE prev_hash IS NOT NULL)
+        ORDER BY rowid DESC LIMIT 1`).get() as any;
       this.lastHash = row?.hash ?? anchor.hash;
+      this.epoch = this.storedEpoch();
     } catch {}
+  }
+
+  private storedEpoch(): number {
+    const row = getDb().prepare("SELECT epoch FROM audit_anchor WHERE id = 1").get() as any;
+    return row?.epoch ?? 0;
   }
 
   /**
@@ -149,7 +194,7 @@ class AuditLogger {
     const row = db.prepare("SELECT hash, known, broken, pruned_at FROM audit_anchor WHERE id = 1").get() as any;
     if (row) return { hash: row.hash, known: !!row.known, broken: row.broken, prunedAt: row.pruned_at };
     const first = db
-      .prepare("SELECT prev_hash FROM audit_events WHERE hash IS NOT NULL ORDER BY ts ASC, rowid ASC LIMIT 1")
+      .prepare(`SELECT prev_hash FROM audit_events WHERE hash IS NOT NULL ORDER BY (prev_hash = '${GENESIS}') DESC, rowid ASC LIMIT 1`)
       .get() as any;
     const hash = first?.prev_hash ?? GENESIS;
     return this.setAnchor({ hash, known: hash === GENESIS, broken: 0, prunedAt: null });
@@ -157,15 +202,30 @@ class AuditLogger {
 
   private setAnchor(a: ChainAnchor): ChainAnchor {
     getDb()
-      .prepare("INSERT OR REPLACE INTO audit_anchor (id, hash, known, broken, pruned_at) VALUES (1, ?, ?, ?, ?)")
+      .prepare(`INSERT INTO audit_anchor (id, hash, known, broken, pruned_at) VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET hash = excluded.hash, known = excluded.known, broken = excluded.broken, pruned_at = excluded.pruned_at`)
       .run(a.hash, a.known ? 1 : 0, a.broken, a.prunedAt);
     return a;
   }
 
+  /** The chain starts over from what is stored now; a server that is running takes note at its next event. */
+  private startNewEpoch(): void {
+    getDb().prepare("UPDATE audit_anchor SET epoch = epoch + 1 WHERE id = 1").run();
+    this.epoch = this.storedEpoch();
+  }
+
   private insert(event: AuditEvent): void {
+    // Immediate: nothing else can rebuild the chain between reading its end and adding to it.
+    getDb().transaction(() => {
+      // `npm run doctor -- --reseed-audit` rebuilt it while this server was running.
+      if (this.storedEpoch() !== this.epoch) this.loadLastHash();
+      this.append(event);
+    }).immediate();
+  }
+
+  private append(event: AuditEvent): void {
     event.prevHash = this.lastHash;
     event.hash = hashEvent(event);
-    this.lastHash = event.hash;
 
     const db = getDb();
     db.prepare(`
@@ -180,6 +240,7 @@ class AuditLogger {
       event.durationMs ?? null, event.success != null ? (event.success ? 1 : 0) : null,
       event.error ?? null, event.prevHash ?? null, event.hash ?? null,
     );
+    this.lastHash = event.hash;
   }
 
   logBlock(label: string, command: string, channel: string, sessionId: string, patternIndex?: number): void {
@@ -316,8 +377,8 @@ class AuditLogger {
 
   verifyChain(): ChainStatus {
     const anchor = this.anchor();
-    const rows = getDb().prepare("SELECT * FROM audit_events ORDER BY ts ASC, rowid ASC").all() as any[];
-    const { brokenLinks } = checkRows(rows, anchor.hash);
+    const rows = getDb().prepare(`SELECT * FROM audit_events ${IN_ORDER}`).all() as any[];
+    const { brokenLinks } = checkChain(rows, anchor.hash);
     const state = brokenLinks.length > 0 || anchor.broken > 0 ? "tampered" : anchor.known ? "intact" : "start-unknown";
     return {
       valid: state === "intact", state, totalChecked: rows.length, brokenLinks,
@@ -327,7 +388,8 @@ class AuditLogger {
 
   exportLog(): string {
     const db = getDb();
-    const rows = db.prepare("SELECT * FROM audit_events ORDER BY ts ASC, rowid ASC").all() as any[];
+    // In the order of the chain, so an exported copy can be checked too.
+    const { rows } = checkChain(db.prepare(`SELECT * FROM audit_events ${IN_ORDER}`).all() as any[], this.anchor().hash);
     return rows.map(r => {
       const evt: AuditEvent = {
         id: r.id, ts: r.ts, type: r.type, channel: r.channel, sessionId: r.session_id,
@@ -411,13 +473,16 @@ class AuditLogger {
 
   clearLog(): void {
     const db = getDb();
-    db.prepare("DELETE FROM audit_events").run();
-    this.setAnchor({ hash: GENESIS, known: true, broken: 0, prunedAt: null });
+    db.transaction(() => {
+      db.prepare("DELETE FROM audit_events").run();
+      this.setAnchor({ hash: GENESIS, known: true, broken: 0, prunedAt: null });
+      this.startNewEpoch();
+    }).immediate();
     this.lastHash = GENESIS;
   }
 
   /**
-   * Recompute prev_hash + hash for every event in chronological order,
+   * Recompute prev_hash + hash for every event in the order they were written,
    * restarting from GENESIS. Use after a chain break is detected (e.g. from
    * a botched migration or pre-chain rows imported in a backfill). This
    * destroys the historical attestation for prior events but restores a
@@ -427,12 +492,14 @@ class AuditLogger {
    */
   reseedChain(): { fixed: number; total: number } {
     const db = getDb();
-    const rows = db.prepare("SELECT * FROM audit_events ORDER BY ts ASC, rowid ASC").all() as any[];
     const update = db.prepare("UPDATE audit_events SET prev_hash = ?, hash = ? WHERE id = ?");
     const { prunedAt } = this.anchor();
     let prev = GENESIS;
     let fixed = 0;
+    let total = 0;
     const txn = db.transaction(() => {
+      const rows = db.prepare(`SELECT * FROM audit_events ${IN_ORDER}`).all() as any[];
+      total = rows.length;
       for (const r of rows) {
         const evt: AuditEvent = {
           id: r.id, ts: r.ts, type: r.type, channel: r.channel, sessionId: r.session_id,
@@ -452,10 +519,11 @@ class AuditLogger {
         prev = newHash;
       }
       this.setAnchor({ hash: GENESIS, known: true, broken: 0, prunedAt });
+      this.startNewEpoch();
     });
-    txn();
+    txn.immediate();
     this.lastHash = prev;
-    return { fixed, total: rows.length };
+    return { fixed, total };
   }
 
   /**
@@ -464,26 +532,43 @@ class AuditLogger {
    * still verifies. The events are checked before they go: a broken link among
    * them is counted, so a clean-up cannot hide that the log was changed.
    *
+   * Only the beginning of the chain is removed, up to the first event that is
+   * still within retention. An event with an old date after that one (the clock
+   * was wrong for a while) stays until its neighbours go.
+   *
    * Returns the number of rows deleted.
    */
   pruneOlderThan(retentionDays: number): number {
     if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
     const db = getDb();
-    const cutoff = Date.now() - retentionDays * 24 * 3_600_000;
+    const now = Date.now();
+    const cutoff = now - retentionDays * 24 * 3_600_000;
     return db.transaction(() => {
+      const newestOld = (db.prepare("SELECT MAX(rowid) AS id FROM audit_events WHERE ts < ?").get(cutoff) as any).id;
+      if (newestOld === null) return 0;
       const anchor = this.anchor();
-      const old = db.prepare("SELECT * FROM audit_events WHERE ts < ? ORDER BY ts ASC, rowid ASC").all(cutoff) as any[];
-      if (old.length === 0) return 0;
+      let found = checkChain(db.prepare(`SELECT rowid AS rid, * FROM audit_events WHERE rowid <= ? ${IN_ORDER}`).all(newestOld) as any[], anchor.hash);
+      // Linked in another order than it was written in: that takes every event to see.
+      if (found.brokenLinks.length > 0) {
+        const all = checkChain(db.prepare(`SELECT rowid AS rid, * FROM audit_events ${IN_ORDER}`).all() as any[], anchor.hash);
+        if (all.brokenLinks.length === 0) found = all;
+      }
+      let count = 0;
+      for (let i = 0; i < found.rows.length; i++) {
+        const { ts } = found.rows[i];
+        if (ts < cutoff) count = i + 1;
+        else if (ts <= now) break;
+        // A date in the future says nothing about its age: the events around it decide.
+      }
+      if (count === 0) return 0;
+      const old = found.rows.slice(0, count);
       const { brokenLinks, lastHash } = checkRows(old, anchor.hash);
-      const info = db.prepare("DELETE FROM audit_events WHERE ts < ?").run(cutoff);
+      const remove = db.prepare("DELETE FROM audit_events WHERE rowid = ?");
+      for (const r of old) remove.run(r.rid);
       // Events missing before the first one kept would be past retention by now too.
-      this.setAnchor({ hash: lastHash, known: true, broken: anchor.broken + brokenLinks.length, prunedAt: Date.now() });
-      const head = db
-        .prepare("SELECT hash FROM audit_events ORDER BY ts DESC, rowid DESC LIMIT 1")
-        .get() as any;
-      this.lastHash = head?.hash ?? lastHash;
-      return info.changes ?? 0;
-    })();
+      this.setAnchor({ hash: lastHash, known: true, broken: anchor.broken + brokenLinks.length, prunedAt: now });
+      return count;
+    }).immediate();
   }
 }
 

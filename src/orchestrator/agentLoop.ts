@@ -7,13 +7,13 @@ import { readAttachmentContent } from "../uploads/uploadHandler.js";
 import { checkSafe } from "../security/safetySpine.js";
 import { auditLogger } from "../security/auditLog.js";
 import { checkLoop } from "../security/loopGuard.js";
-import { checkLLMQuota, checkSkillQuota } from "../security/quotaTracker.js";
+import { checkLLMQuota, checkSkillQuota, getQuotaStatus } from "../security/quotaTracker.js";
 import { paths } from "../paths.js";
-import { alreadyRanText, cutOffReplyText, finalReplyText, replayableTurns } from "./replyGuard.js";
+import { alreadyRanText, cutOffReplyText, finalReplyText } from "./replyGuard.js";
 import { inSessionTurn } from "./sessionQueue.js";
 import {
   Session, SessionMessage, ThinkingLevel, THINKING_LEVELS,
-  getOrCreateSession, appendToSession, compactIfNeeded, saveSession, UNREADABLE_CHAT_NOTICE
+  getOrCreateSession, appendToSession, compactIfNeeded, turnsForModel, saveSession, UNREADABLE_CHAT_NOTICE
 } from "./sessionStore.js";
 
 // Phrases that ENTER strategist mode (intentional, not accidental)
@@ -201,7 +201,14 @@ async function runTurn(
   }
 
   // Replay session history (only user/assistant messages, skip tool details for token efficiency)
-  for (const m of replayableTurns(session.messages)) {
+  const { turns, omitted } = turnsForModel(session.messages);
+  if (omitted > 0) {
+    messages.push({
+      role: "system",
+      content: `${omitted} earlier message(s) of this conversation are stored but not included here, because they could not be summarized yet. If the user refers to something you cannot see, say so.`
+    });
+  }
+  for (const m of turns) {
     messages.push({ role: m.role, content: m.content });
   }
 
@@ -241,7 +248,7 @@ async function runTurn(
     const quota = checkLLMQuota(msg.userId);
     if (!quota.allowed) {
       const mins = Math.ceil(quota.resetInMs / 60_000);
-      const finalText = `${notice}Rate limit reached. You have used all ${100} LLM calls this hour. Resets in ~${mins} minutes.`;
+      const finalText = `${notice}Rate limit reached. You have used all ${getQuotaStatus(msg.userId).llmLimit} LLM calls this hour. Resets in ~${mins} minutes.`;
       appendToSession(session, { role: "assistant", content: finalText, ts: Date.now() });
       saveSession(session);
       return { final: finalText, toolResults, sessionId: sid };

@@ -14,6 +14,20 @@ export const SKILL_CONFIG_FILES = [
 ];
 
 /**
+ * The skills that ship with this version. Restore leaves them as installed: a
+ * backup holds the ones of the version it was made with.
+ */
+export const BUILT_IN_SKILLS: ReadonlySet<string> = new Set([
+  "browser_skill", "canvas_skill", "clipboard_skill", "code_runner_skill",
+  "cron_skill", "database_skill", "email_skill", "exchange_data_skill",
+  "exec_skill", "filesystem_skill", "git_skill", "grayscale_image_download_skill",
+  "hyperliquid_skill", "image_gen_skill", "json_transform_skill", "market_scanner_skill",
+  "pdf_skill", "portfolio_skill", "reminder_skill", "risk_calculator_skill",
+  "search_skill", "sentiment_skill", "session_bridge_skill", "taapi_io_price_retriever_skill",
+  "web_fetch_skill", "wikipedia_retriever_skill",
+]);
+
+/**
  * With DATA_DIR set to another folder, the skills' own files stay in the
  * folder Wardyn is started from (see "Filesystem layout" in the README).
  * Null when both are the same folder.

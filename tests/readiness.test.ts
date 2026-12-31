@@ -652,6 +652,47 @@ async function run() {
     }
   });
 
+  await test("round 86: Claude 5.6 is on the Setup page, has its price, and gets only settings it accepts", async () => {
+    const html = readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8");
+    assert.match(html, /'claude-sonnet-5-6'/);
+    assert.match(html, /'claude-opus-5-6', label: '[^']*30-day data retention/);
+    const usage = await import("../src/llm/usageStore.js");
+    const M = 1_000_000;
+    assert.deepStrictEqual([usage.estimateCost("claude-opus-5-6", M, M), usage.estimateCost("claude-sonnet-5-6", M, M)], [24, 12]);
+    assert.ok(Math.abs(usage.estimateCost("claude-opus-5-6", 2 * M, 0, M, M)! - 5.2) < 1e-9);
+    assert.ok(Math.abs(usage.estimateCost("claude-sonnet-5-6", 2 * M, 0, M, M)! - 2.6) < 1e-9);
+
+    const axios = (await import("axios")).default;
+    const { anthropicProvider } = await import("../src/llm/providers/anthropic.js");
+    const saved = axios.defaults.adapter;
+    const savedModel = process.env.ANTHROPIC_MODEL;
+    let body: any;
+    axios.defaults.adapter = async (config: any) => {
+      body = JSON.parse(config.data);
+      return { data: { content: [{ type: "thinking", thinking: "", signature: "s" }, { type: "tool_use", id: "t2", name: "x", input: {} }], stop_reason: "tool_use", usage: {} }, status: 200, statusText: "OK", headers: {}, config } as any;
+    };
+    try {
+      for (const model of ["claude-opus-5-6", "claude-sonnet-5-6"]) for (const thinkingLevel of ["off", "minimal", "low", "medium", "high", "xhigh"] as const) {
+        process.env.ANTHROPIC_MODEL = model;
+        const messages: any[] = [{ role: "system", content: "s" }, { role: "user", content: "hi" }];
+        const tools = [{ name: "x", description: "d", parameters: { type: "object", properties: {} } }];
+        const first = await anthropicProvider.callLLM({ messages, tools, thinkingLevel }, "dummy");
+        messages.push({ role: "assistant", content: null, tool_calls: first.tool_calls }, { role: "tool", tool_call_id: "t2", content: "ok" });
+        await anthropicProvider.callLLM({ messages, tools, thinkingLevel }, "dummy");
+        assert.deepStrictEqual(Object.keys(body).sort(), ["max_tokens", "messages", "model", "output_config", "system", "thinking", "tools"]);
+        assert.strictEqual(body.model, model);
+        assert.deepStrictEqual(body.thinking, { type: "adaptive" });
+        assert.ok(["low", "medium", "high", "xhigh"].includes(body.output_config.effort));
+        assert.strictEqual(body.messages.at(-1).role, "user", "no prefilled assistant turn");
+        // Inside a tool loop too: no thinking block goes back, so none can go back changed.
+        assert.doesNotMatch(JSON.stringify(body.messages), /"type":"(redacted_)?thinking"/);
+      }
+    } finally {
+      axios.defaults.adapter = saved;
+      if (savedModel === undefined) delete process.env.ANTHROPIC_MODEL; else process.env.ANTHROPIC_MODEL = savedModel;
+    }
+  });
+
   await test("the Setup page offers no deprecated Claude model", () => {
     const html = readFileSync(path.join(process.cwd(), "public", "setup.html"), "utf8");
     assert.doesNotMatch(html, /'claude-opus-4-5'/);
@@ -1093,6 +1134,64 @@ async function run() {
     });
   });
 
+  await test("round 86: a long chat loses no message when its summary fails, and the model still gets a bounded request", async () => {
+    const st = await import("../src/orchestrator/sessionStore.js");
+    const fill = (id: string, n: number) => {
+      const s = st.getOrCreateSession(id, "u");
+      for (let i = 0; i < n; i++) st.appendToSession(s, { role: i % 2 ? "assistant" : "user", content: `m${i}`, ts: 1 });
+      st.saveSession(s);
+      return s;
+    };
+    const quiet = console.warn; const warned: string[] = []; console.warn = (...a: any[]) => { warned.push(a.join(" ")); };
+    const clock = Date.now; let ahead = 0; Date.now = () => clock() + ahead;
+    const isSummary = (messages: any[]) => /^Summarize this conversation/.test(messages[0].content);
+    try {
+      // Empty, cut off, declined, and refused by the provider.
+      const bad: Array<[string, () => any]> = [
+        ["empty", () => ({ content: "  " })], ["refusal", () => ({ content: "", refusal: "no" })], ["down", () => { throw new Error("HTTP 500"); }],
+      ];
+      for (const [name, reply] of bad) {
+        const id = `r86-${name}`;
+        fill(id, 60);
+        let summaries = 0; let seen: any[] = [];
+        await withModel((_n, messages) => {
+          if (isSummary(messages)) { summaries++; return reply(); }
+          seen = messages; return { content: "ok" };
+        }, async () => {
+          await loop79(ask79("next"), [], "ollama-local", { sessionId: id });
+          assert.deepStrictEqual(st.loadSession(id)!.messages.map(m => m.content), [...Array.from({ length: 60 }, (_, i) => `m${i}`), "next", "ok"], name);
+          assert.strictEqual(st.loadSession(id)!.summary, "");
+          const turns = seen.filter(m => m.role !== "system").map(m => m.content);
+          assert.deepStrictEqual([turns.length, turns[0], turns.at(-1)], [41, "m20", "next"], name);
+          assert.ok(seen.some(m => m.role === "system" && /^20 earlier message\(s\)/.test(m.content)));
+          // Not tried again on every message, but tried again.
+          await loop79(ask79("soon"), [], "ollama-local", { sessionId: id });
+          assert.strictEqual(summaries, 1);
+          ahead += 61_000;
+          await loop79(ask79("later"), [], "ollama-local", { sessionId: id });
+          assert.strictEqual(summaries, 2);
+        });
+      }
+      assert.ok(warned.some(w => /all its messages are kept/.test(w)));
+      // With a summary the older half goes, and what is left starts with the user.
+      const s = fill("r86-good", 42);
+      await withModel(() => ({ content: " What was said. " }), () => st.compactIfNeeded(s, "ollama-local"));
+      assert.deepStrictEqual([s.summary, s.messages.length, s.messages[0].content], ["What was said.", 20, "m22"]);
+    } finally { console.warn = quiet; Date.now = clock; }
+  });
+
+  await test("round 86: the hourly limit message names the limit that is set", async () => {
+    const { setSetting, deleteSetting } = await import("../src/security/settingsStore.js");
+    setSetting("USER_QUOTA_LLM", "1");
+    try {
+      await withModel(() => ({ content: "ok" }), async () => {
+        await loop79(ask79("a", "r86-quota"), [], "ollama-local", { sessionId: "r86-quota" });
+        const r = await loop79(ask79("b", "r86-quota"), [], "ollama-local", { sessionId: "r86-quota" });
+        assert.match(r.final, /You have used all 1 LLM calls this hour/);
+      });
+    } finally { deleteSetting("USER_QUOTA_LLM"); }
+  });
+
   await test("the session queue: other sessions, errors, nested turns, cancel and a hung turn never block it", async () => {
     const { inSessionTurn } = await import("../src/orchestrator/sessionQueue.js");
     const never = new Promise<never>(() => {});
@@ -1213,6 +1312,67 @@ async function run() {
       const same = run("backup.ts", ["--dest", path.join(app, "b2")], app);
       assert.strictEqual(same.status, 0, same.stderr);
       assert.doesNotMatch(same.stdout, /app-folder/);
+    } finally {
+      rmSync(app, { recursive: true, force: true });
+    }
+  });
+
+  await test("round 86: restore leaves the built-in skills alone, brings back your own, and refuses a changed backup", async () => {
+    const { spawnSync } = await import("child_process");
+    const { readdirSync, appendFileSync } = await import("fs");
+    const { BUILT_IN_SKILLS } = await import("../scripts/statePaths.js");
+    const repo = process.cwd();
+    const shipped = spawnSync("git", ["ls-files", "skills"], { encoding: "utf8" }).stdout.split(/\r?\n/).filter(Boolean).map(f => f.split("/")[1]);
+    if (shipped.length > 0) assert.deepStrictEqual([...BUILT_IN_SKILLS].sort(), [...new Set(shipped)].sort(), "BUILT_IN_SKILLS in scripts/statePaths.ts lists the skills that ship");
+
+    const app = mkdtempSync(path.join(os.tmpdir(), "wardyn-r86-"));
+    const put = (f: string, text: string) => { mkdirSync(path.dirname(path.join(app, f)), { recursive: true }); writeFileSync(path.join(app, f), text); };
+    const read = (f: string) => readFileSync(path.join(app, f), "utf8");
+    const run = (script: string, ...args: string[]) => {
+      const env: any = { ...process.env, PORT: "1" }; delete env.DATA_DIR;
+      return spawnSync(process.execPath, [path.join(repo, "node_modules", "tsx", "dist", "cli.mjs"), path.join(repo, "scripts", script), ...args], { cwd: app, encoding: "utf8", env, timeout: 60_000 });
+    };
+    try {
+      put("memory/MEMORY.md", "M");
+      put("skills/search_skill/index.ts", "old and unsafe");
+      put("skills/search_skill/output/kept.txt", "made by the skill");
+      put("skills/git_skill/index.ts", "same\r\n");
+      put("skills/mine/index.ts", "export async function execute(a) { return 'mine'; }");
+      put("skills/mine/SKILL.md", "Mine");
+      assert.strictEqual(run("backup.ts", "--dest", path.join(app, "b")).status, 0);
+      const made = path.join(app, "b", readdirSync(path.join(app, "b"))[0]);
+
+      // The next version, with a fix in one built-in skill and without the user's.
+      rmSync(path.join(app, "skills"), { recursive: true });
+      put("skills/search_skill/index.ts", "fixed");
+      put("skills/git_skill/index.ts", "same\n");
+      mkdirSync(path.join(app, "dist", "skills"), { recursive: true });
+      put("memory/MEMORY.md", "newer");
+      const back = run("restore.ts", "--from", made);
+      assert.strictEqual(back.status, 0, back.stderr + back.stdout);
+      assert.strictEqual(read("skills/search_skill/index.ts"), "fixed");
+      assert.strictEqual(read("skills/search_skill/output/kept.txt"), "made by the skill");
+      assert.match(back.stdout, /another version of them: search_skill\./);
+      assert.match(back.stdout, /your own: mine/);
+      assert.match(read("skills/mine/index.ts"), /'mine'/);
+      assert.match(read("dist/skills/mine/index.js"), /export async function execute/);
+      assert.strictEqual(read("dist/skills/mine/SKILL.md"), "Mine");
+      assert.strictEqual(read("memory/MEMORY.md"), "M");
+
+      // Changed, added and missing files each stop it before anything is written.
+      put("memory/MEMORY.md", "newer");
+      appendFileSync(path.join(made, "skills", "mine", "index.ts"), "// changed");
+      mkdirSync(path.join(made, "skills", "extra")); writeFileSync(path.join(made, "skills", "extra", "index.ts"), "x");
+      rmSync(path.join(made, "skills", "mine", "SKILL.md"));
+      writeFileSync(path.join(made, "memory", ".DS_Store"), "");
+      const no = run("restore.ts", "--from", made, "--force");
+      assert.strictEqual(no.status, 3);
+      assert.match(no.stderr, /^3 file\(s\) in this backup/m);
+      for (const line of ["missing: skills/mine/SKILL.md", "changed: skills/mine/index.ts", "added: skills/extra/index.ts", "Nothing was restored"]) assert.ok(no.stderr.includes(line), line);
+      assert.strictEqual(read("memory/MEMORY.md"), "newer");
+      assert.ok(!existsSync(path.join(app, "skills", "extra")));
+      assert.strictEqual(run("restore.ts", "--from", made, "--allow-changed").status, 0);
+      assert.match(read("skills/mine/index.ts"), /changed/);
     } finally {
       rmSync(app, { recursive: true, force: true });
     }
@@ -1413,6 +1573,83 @@ async function run() {
     db.prepare("DELETE FROM audit_anchor").run();
     log81.pruneOlderThan(90);
     assert.deepStrictEqual(state81(), ["intact", true, 3]);
+    log81.clearLog();
+  });
+
+  await test("round 86: a clock that is set back never makes a sound log look tampered, also after a restart and a clean-up", () => {
+    log81.clearLog();
+    old81(5, "a", "b");
+    old81(5.5, "c"); // the clock went back half a day
+    assert.deepStrictEqual(state81(), ["intact", true, 3]);
+    const again = new (log81.constructor as any)();
+    again.logBlock("synth", "d", "test", "s", 0);
+    assert.deepStrictEqual(state81(), ["intact", true, 4]);
+    assert.deepStrictEqual(log81.exportLog().trim().split("\n").map((l: string) => JSON.parse(l).blockedCommand), ["a", "b", "c", "d"]);
+
+    // Clean-up: an old date after a recent event waits for it, and a date in the future holds nothing up.
+    log81.clearLog();
+    old81(100, "a"); old81(-400, "b"); old81(99, "c"); old81(5, "d"); old81(20_000, "e"); old81(4, "f");
+    assert.deepStrictEqual(state81(), ["intact", true, 6]);
+    assert.strictEqual(log81.pruneOlderThan(90), 3);
+    assert.deepStrictEqual(state81(), ["intact", true, 3]);
+    assert.strictEqual(log81.pruneOlderThan(90), 0);
+    assert.strictEqual(log81.pruneOlderThan(4.5), 2);
+    assert.deepStrictEqual(state81(), ["intact", true, 1]);
+    log81.clearLog();
+  });
+
+  await test("round 86: with the clock set back, a changed, deleted, reordered or added event is still detected", () => {
+    const make = () => { log81.clearLog(); old81(5, "a", "b"); old81(6, "c", "d"); old81(4, "e"); };
+    const swap = (col: string) => `UPDATE audit_events SET ${col} = (SELECT o.${col} FROM audit_events o WHERE o.blocked_command = CASE audit_events.blocked_command WHEN 'b' THEN 'c' ELSE 'b' END) WHERE blocked_command IN ('b', 'c')`;
+    const attacks: Array<[string, string]> = [
+      ["edited", "UPDATE audit_events SET session_id = 'x' WHERE blocked_command = 'c'"],
+      ["deleted, first", "DELETE FROM audit_events WHERE blocked_command = 'a'"],
+      ["deleted, middle", "DELETE FROM audit_events WHERE blocked_command = 'c'"],
+      ["times swapped", swap("ts")],
+      ["links swapped", swap("prev_hash")],
+      ["contents swapped", "UPDATE audit_events SET blocked_command = CASE blocked_command WHEN 'b' THEN 'c' ELSE 'b' END WHERE blocked_command IN ('b', 'c')"],
+      ["added", "INSERT INTO audit_events (id, ts, type, channel, session_id, blocked_command, prev_hash, hash) SELECT 'new', ts, type, channel, session_id, 'new', prev_hash, 'h' FROM audit_events WHERE blocked_command = 'c'"],
+    ];
+    for (const [name, sql] of attacks) {
+      make();
+      assert.strictEqual(state81()[0], "intact", name);
+      db.prepare(sql).run();
+      assert.deepStrictEqual(state81().slice(0, 2), ["tampered", false], name);
+      log81.pruneOlderThan(3); // a clean-up does not hide it
+      assert.strictEqual(state81()[0], "tampered", `${name}, after a clean-up`);
+    }
+    // The newest events removed under a running server show at the next event.
+    make();
+    db.prepare("DELETE FROM audit_events WHERE blocked_command = 'e'").run();
+    old81(1, "f");
+    assert.strictEqual(state81()[0], "tampered");
+    log81.clearLog();
+  });
+
+  await test("round 86: a log an earlier version rebuilt in order of time still verifies, and a rebuild by another process is picked up", () => {
+    log81.clearLog();
+    old81(5, "a", "b"); old81(6, "c"); old81(4, "d");
+    // As v0.1.18's --reseed-audit left it: linked by time, c first.
+    const rows = db.prepare("SELECT rowid AS rid, * FROM audit_events ORDER BY ts ASC, rowid ASC").all() as any[];
+    const at = Object.fromEntries(rows.map(r => [r.blocked_command, r.rid]));
+    db.prepare("UPDATE audit_events SET rowid = rowid + 100").run();
+    ["c", "a", "b", "d"].forEach((c, i) => db.prepare("UPDATE audit_events SET rowid = ? WHERE blocked_command = ?").run(i + 1, c));
+    log81.reseedChain();
+    db.prepare("UPDATE audit_events SET rowid = rowid + 100").run();
+    for (const [c, rid] of Object.entries(at)) db.prepare("UPDATE audit_events SET rowid = ? WHERE blocked_command = ?").run(rid, c);
+    assert.deepStrictEqual(state81(), ["intact", true, 4]);
+    const again = new (log81.constructor as any)();
+    again.logBlock("synth", "e", "test", "s", 0);
+    assert.deepStrictEqual(state81(), ["intact", true, 5]);
+    db.prepare("DELETE FROM audit_events WHERE blocked_command = 'a'").run();
+    assert.strictEqual(state81()[0], "tampered");
+
+    // doctor --reseed-audit while the server (log81) runs.
+    log81.clearLog(); old81(3, "a", "b", "c");
+    db.prepare("UPDATE audit_events SET session_id = 'x' WHERE blocked_command = 'b'").run();
+    new (log81.constructor as any)().reseedChain();
+    old81(2, "d");
+    assert.deepStrictEqual(state81(), ["intact", true, 4]);
     log81.clearLog();
   });
 

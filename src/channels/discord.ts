@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, Message as DiscordMessage, Partials } from "discord.js";
+import { Client, ClientUser, GatewayIntentBits, Message as DiscordMessage, Partials } from "discord.js";
 import { chatErrorReply } from "../llm/router.js";
 import { loadChannelConfig } from "./channelConfig.js";
 import { Message, SkillMeta } from "../types.js";
@@ -58,6 +58,17 @@ export async function routeDiscordMessage(
   return "answered";
 }
 
+/**
+ * Is the bot itself addressed: by its own mention, by a reply to it, or by the
+ * role Discord made for it when it joined (it has the bot's name)? @everyone,
+ * @here and a role the bot shares with people do not count.
+ */
+export function mentionsBot(msg: Pick<DiscordMessage, "mentions" | "guild">, me: ClientUser): boolean {
+  if (msg.mentions.has(me, { ignoreEveryone: true, ignoreRoles: true })) return true;
+  const ownRole = msg.guild?.members.me?.roles.botRole;
+  return !!ownRole && msg.mentions.roles.has(ownRole.id);
+}
+
 function getToken(): string {
   const cfg = loadChannelConfig();
   return cfg.discord?.botToken || process.env.DISCORD_BOT_TOKEN || "";
@@ -104,7 +115,7 @@ export function startDiscordBot(
       authorIsBot: msg.author.bot,
       channelId: msg.channelId,
       isDM: !msg.guild,
-      mentioned: !!me && msg.mentions.has(me),
+      mentioned: !!me && mentionsBot(msg, me),
       text: me ? msg.content.replace(new RegExp(`<@!?${me.id}>`, "g"), "").trim() : msg.content.trim(),
     };
 

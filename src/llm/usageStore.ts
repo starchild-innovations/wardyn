@@ -69,8 +69,10 @@ const DEFAULT_PRICES: Record<string, PriceRow> = {
   "claude-mythos-5-1":  { input: 10.00, cachedInput: 0.25, cacheWrite: 12.50, output: 50.00 },
   "claude-fable-5":     { input: 10.00, cachedInput: 1.00, cacheWrite: 12.50, output: 50.00 },
   "claude-mythos-5":    { input: 10.00, cachedInput: 1.00, cacheWrite: 12.50, output: 50.00 },
+  "claude-opus-5-6":    { input: 4.00,  cachedInput: 0.20, cacheWrite: 5.00,  output: 20.00 },
   "claude-opus-5-5":    { input: 4.00,  cachedInput: 0.20, cacheWrite: 5.00,  output: 20.00 },
   "claude-opus-5":      { input: 5.00,  cachedInput: 0.50, cacheWrite: 6.25,  output: 25.00 },
+  "claude-sonnet-5-6":  { input: 2.00,  cachedInput: 0.10, cacheWrite: 2.50,  output: 10.00 },
   "claude-sonnet-5-5":  { input: 2.00,  cachedInput: 0.10, cacheWrite: 2.50,  output: 10.00 },
   "claude-sonnet-5":    { input: 2.00,  cachedInput: 0.20, cacheWrite: 2.50,  output: 10.00 },
   // Prompts over 100K tokens are billed at the higher rates. The long cache rates

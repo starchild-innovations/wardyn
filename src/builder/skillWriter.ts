@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, writeFileSync, rmSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from "fs";
 import { randomUUID } from "crypto";
 import path from "path";
 import ts from "typescript";
@@ -168,6 +168,22 @@ export function writeSkill(result: BuilderResult): void {
     writeFileSync(path.join(distDir, "index.js"), js, "utf8");
     writeFileSync(path.join(distDir, "SKILL.md"), result.skillMd, "utf8");
   }
+}
+
+/**
+ * Compile a skill that is already in skills/ for the built server, which loads
+ * dist/skills. Without a build there is nothing to do. Throws when index.ts
+ * does not compile.
+ */
+export function buildInstalledSkill(name: string): void {
+  if (!existsSync(distSkillsDir())) return;
+  const skillDir = path.join(skillsDir(), name);
+  const js = compileIndex(readFileSync(path.join(skillDir, "index.ts"), "utf8"));
+  const distDir = path.join(distSkillsDir(), name);
+  mkdirSync(distDir, { recursive: true });
+  writeFileSync(path.join(distDir, "index.js"), js, "utf8");
+  const md = path.join(skillDir, "SKILL.md");
+  if (existsSync(md)) writeFileSync(path.join(distDir, "SKILL.md"), readFileSync(md));
 }
 
 /**

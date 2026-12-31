@@ -1,4 +1,5 @@
 import multer from "multer";
+import type { NextFunction, Request, Response } from "express";
 import path from "path";
 import { randomUUID } from "crypto";
 import { mkdirSync, existsSync, readdirSync, statSync, unlinkSync, readFileSync } from "fs";
@@ -11,6 +12,7 @@ const UPLOADS_DIR = paths.uploads();
 // resolve the dir on a fresh install, before any upload has landed.
 mkdirSync(UPLOADS_DIR, { recursive: true });
 const MAX_FILE_SIZE = 30 * 1024 * 1024; // 30 MB
+export const MAX_FILES = 10;
 const UPLOAD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -38,21 +40,69 @@ function ensureDir() {
   mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
+/**
+ * A file's name as it is stored and as the model is told. The name is whatever
+ * the sender chose, so it is cut down to one short line: letters, digits,
+ * spaces and `. _ - ( )` stay, anything else (line breaks, brackets, quotes,
+ * slashes, invisible characters) becomes "_", and it cannot pass for the
+ * "--- File ---" lines around its content.
+ */
+export function safeFileName(original: string): string {
+  const ext = path.extname(original).toLowerCase().replace(/[^a-z0-9.]/g, "").slice(0, 12);
+  const base = path.basename(original.replace(/\\/g, "/"));
+  let stem = (ext && base.toLowerCase().endsWith(ext) ? base.slice(0, -ext.length) : base)
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{M}\p{N} ._()-]/gu, "_")
+    .replace(/-{2,}/g, "-").replace(/_{2,}/g, "_").replace(/\.{2,}/g, ".").replace(/ {2,}/g, " ")
+    .replace(/^[ .]+|[ .]+$/g, "");
+  // File systems count bytes, and allow 255 with the id in front.
+  const letters = [...stem];
+  while (Buffer.byteLength(letters.join("")) > 120) letters.pop();
+  stem = letters.join("").trim();
+  return (stem || "file") + ext;
+}
+
+const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Stored as "<id>_<name>", so the name is still known when the message that uses the file arrives. */
+function splitStored(fileName: string): { id: string; name: string } {
+  return { id: fileName.slice(0, 36), name: fileName.charAt(36) === "_" ? fileName.slice(37) : fileName };
+}
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     ensureDir();
     cb(null, UPLOADS_DIR);
   },
   filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    cb(null, `${randomUUID()}${ext}`);
+    cb(null, `${randomUUID()}_${safeFileName(file.originalname)}`);
   },
 });
+
+class UploadRefused extends Error {}
+
+/** Answers an upload that was refused with the reason. Goes right after `upload` in the route. */
+export function uploadErrorHandler(err: any, _req: Request, res: Response, next: NextFunction) {
+  if (err instanceof UploadRefused) return res.status(415).json({ ok: false, error: err.message });
+  if (err instanceof multer.MulterError) {
+    if (err.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ ok: false, error: `A file is larger than ${MAX_FILE_SIZE / 1024 / 1024} MB.` });
+    }
+    // multer reports one file too many as an unexpected "files" field.
+    if (err.code === "LIMIT_FILE_COUNT" || (err.code === "LIMIT_UNEXPECTED_FILE" && err.field === "files")) {
+      return res.status(400).json({ ok: false, error: `At most ${MAX_FILES} files can be uploaded at once.` });
+    }
+    return res.status(400).json({ ok: false, error: `The upload could not be read: ${err.message}.` });
+  }
+  next(err);
+}
 
 function fileFilter(_req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) {
   const ext = path.extname(file.originalname).toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) {
-    cb(new Error(`File type ${ext} not allowed`));
+    cb(new UploadRefused(ext
+      ? `Files of type ${ext.replace(/[^a-z0-9.]/g, "").slice(0, 12)} cannot be uploaded: "${safeFileName(file.originalname)}".`
+      : `A file needs an ending such as .txt or .pdf: "${safeFileName(file.originalname)}" has none.`));
     return;
   }
   cb(null, true);
@@ -62,12 +112,12 @@ export const upload = multer({
   storage,
   limits: { fileSize: MAX_FILE_SIZE },
   fileFilter,
+  defParamCharset: "utf8", // browsers send file names as UTF-8
 });
 
 export function fileToAttachment(file: Express.Multer.File): Attachment {
   return {
-    id: path.basename(file.filename, path.extname(file.filename)),
-    name: file.originalname,
+    ...splitStored(file.filename),
     mimeType: file.mimetype,
     path: file.path,
     size: file.size,
@@ -156,6 +206,7 @@ export function cleanExpiredUploads(): void {
 }
 
 export function getAttachmentById(id: string): Attachment | null {
+  if (!ID.test(id)) return null;
   ensureDir();
   const files = readdirSync(UPLOADS_DIR);
   const match = files.find(f => f.startsWith(id));
@@ -171,7 +222,7 @@ export function getAttachmentById(id: string): Attachment | null {
   };
   return {
     id,
-    name: match,
+    name: splitStored(match).name,
     mimeType: mimeMap[ext] || "application/octet-stream",
     path: fp,
     size: stat.size,

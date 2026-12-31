@@ -45,6 +45,8 @@ export interface LLMResponse {
   truncated?: boolean;
   /** Names of the tools a cut-off reply was asking for. They are not run. */
   cutToolCalls?: string[];
+  /** The model declined the request; `text` says so. */
+  declined?: boolean;
   usage?: LLMUsage;
 }
 

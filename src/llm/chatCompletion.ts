@@ -1,6 +1,6 @@
 import type { LLMResponse } from "./types.js";
 
-type Reply = Pick<LLMResponse, "tool_calls" | "text" | "truncated" | "cutToolCalls">;
+type Reply = Pick<LLMResponse, "tool_calls" | "text" | "truncated" | "cutToolCalls" | "declined">;
 
 /**
  * A reply the model did not finish. Its tool calls are dropped, all of them: a
@@ -36,7 +36,7 @@ export function readChatCompletion(data: any, providerLabel = "The model provide
   }
   // OpenAI puts a refusal in its own field and leaves content empty.
   if (typeof message.refusal === "string" && message.refusal.trim() && !(typeof message.content === "string" && message.content.trim())) {
-    return { tool_calls: null, text: `The model declined this request: ${message.refusal.trim()}` };
+    return { tool_calls: null, text: `The model declined this request: ${message.refusal.trim()}`, declined: true };
   }
   if (calls.length > 0) return { tool_calls: calls, text: null };
   return { tool_calls: null, text: message.content };

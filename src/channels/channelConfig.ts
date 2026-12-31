@@ -19,6 +19,12 @@ function getPassphrase(): string {
 }
 
 /**
+ * channels.json shows a stored secret as "****" and its last four characters.
+ * That text is not the secret: it is never used as one and never stored as one.
+ */
+export const realSecret = (value: unknown): string => (typeof value === "string" && !value.startsWith("****") ? value : "");
+
+/**
  * Load channel config from encrypted vault first, fall back to legacy plaintext.
  * Secrets in vault are stored as channel:<channel>:<field> keys.
  */
@@ -32,8 +38,7 @@ export function loadChannelConfig(): ChannelConfig {
   if (!config.telegram && !config.discord && !config.slack) {
     if (existsSync(CONFIG_PATH)) {
       try {
-        const legacy = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as ChannelConfig;
-        cached = legacy;
+        cached = toConfig(JSON.parse(readFileSync(CONFIG_PATH, "utf8")));
         return cached;
       } catch {}
     }
@@ -43,26 +48,29 @@ export function loadChannelConfig(): ChannelConfig {
   return cached;
 }
 
+/** A config of the real secrets in `raw`. Slack's two are independent: one can be saved before the other. */
+function toConfig(raw: any): ChannelConfig {
+  const config: ChannelConfig = {};
+  const telegram = realSecret(raw?.telegram?.botToken);
+  const discord = realSecret(raw?.discord?.botToken);
+  const slack = { botToken: realSecret(raw?.slack?.botToken), signingSecret: realSecret(raw?.slack?.signingSecret) };
+  if (telegram) config.telegram = { botToken: telegram };
+  if (discord) config.discord = { botToken: discord };
+  if (slack.botToken || slack.signingSecret) config.slack = slack;
+  return config;
+}
+
 function loadFromVault(): ChannelConfig {
   const pp = getPassphrase();
   if (!pp) return {};
   try {
     const keys = loadKeys(pp);
-    const config: ChannelConfig = {};
-
-    if (keys[`${VAULT_PREFIX}telegram:botToken`]) {
-      config.telegram = { botToken: keys[`${VAULT_PREFIX}telegram:botToken`] };
-    }
-    if (keys[`${VAULT_PREFIX}discord:botToken`]) {
-      config.discord = { botToken: keys[`${VAULT_PREFIX}discord:botToken`] };
-    }
-    if (keys[`${VAULT_PREFIX}slack:botToken`]) {
-      config.slack = {
-        botToken: keys[`${VAULT_PREFIX}slack:botToken`],
-        signingSecret: keys[`${VAULT_PREFIX}slack:signingSecret`] ?? "",
-      };
-    }
-    return config;
+    const key = (name: string) => keys[`${VAULT_PREFIX}${name}`];
+    return toConfig({
+      telegram: { botToken: key("telegram:botToken") },
+      discord: { botToken: key("discord:botToken") },
+      slack: { botToken: key("slack:botToken"), signingSecret: key("slack:signingSecret") },
+    });
   } catch {
     return {};
   }
@@ -79,17 +87,17 @@ export function saveChannelConfig(config: ChannelConfig): void {
 
   // Store secrets in encrypted vault
   if (pp) {
-    if (config.telegram?.botToken) {
-      storeKey(`${VAULT_PREFIX}telegram:botToken`, config.telegram.botToken, pp);
+    if (realSecret(config.telegram?.botToken)) {
+      storeKey(`${VAULT_PREFIX}telegram:botToken`, config.telegram!.botToken, pp);
     }
-    if (config.discord?.botToken) {
-      storeKey(`${VAULT_PREFIX}discord:botToken`, config.discord.botToken, pp);
+    if (realSecret(config.discord?.botToken)) {
+      storeKey(`${VAULT_PREFIX}discord:botToken`, config.discord!.botToken, pp);
     }
-    if (config.slack?.botToken) {
-      storeKey(`${VAULT_PREFIX}slack:botToken`, config.slack.botToken, pp);
-      if (config.slack.signingSecret) {
-        storeKey(`${VAULT_PREFIX}slack:signingSecret`, config.slack.signingSecret, pp);
-      }
+    if (realSecret(config.slack?.botToken)) {
+      storeKey(`${VAULT_PREFIX}slack:botToken`, config.slack!.botToken, pp);
+    }
+    if (realSecret(config.slack?.signingSecret)) {
+      storeKey(`${VAULT_PREFIX}slack:signingSecret`, config.slack!.signingSecret, pp);
     }
   }
 
@@ -148,10 +156,10 @@ export function migrateChannelSecrets(): { migrated: number } {
     if (legacy.slack?.botToken && !legacy.slack.botToken.startsWith("****")) {
       storeKey(`${VAULT_PREFIX}slack:botToken`, legacy.slack.botToken, pp);
       count++;
-      if (legacy.slack.signingSecret && !legacy.slack.signingSecret.startsWith("****")) {
-        storeKey(`${VAULT_PREFIX}slack:signingSecret`, legacy.slack.signingSecret, pp);
-        count++;
-      }
+    }
+    if (legacy.slack?.signingSecret && !legacy.slack.signingSecret.startsWith("****")) {
+      storeKey(`${VAULT_PREFIX}slack:signingSecret`, legacy.slack.signingSecret, pp);
+      count++;
     }
 
     if (count > 0) {
