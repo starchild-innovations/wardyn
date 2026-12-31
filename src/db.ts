@@ -232,6 +232,8 @@ function migrate(db: Database.Database): void {
   addColumnIfMissing(db, "sessions", "thinking_level", "TEXT NOT NULL DEFAULT 'medium'");
   addColumnIfMissing(db, "llm_usage", "cached_tokens", "INTEGER");
   addColumnIfMissing(db, "llm_usage", "cache_write_tokens", "INTEGER");
+  // Counts rebuilds and clears of the audit log, so a server that is running notices one made by another process.
+  addColumnIfMissing(db, "audit_anchor", "epoch", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "approvals", "smoke_test", "TEXT"); // JSON: how the build's test run went
 }
 

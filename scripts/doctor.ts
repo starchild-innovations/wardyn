@@ -7,7 +7,7 @@
  *
  *   npm run doctor
  *   npm run doctor -- --json
- *   npm run doctor -- --reseed-audit   # rewrites the audit chain from GENESIS
+ *   npm run doctor -- --reseed-audit   # rewrites the audit chain from GENESIS (also while Wardyn runs)
  */
 import { existsSync, statSync, readdirSync, readFileSync } from "fs";
 import path from "path";

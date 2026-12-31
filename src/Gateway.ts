@@ -14,8 +14,9 @@ import { sendTelegramReply, logTelegramFailure, extractChatId } from "./channels
 import { sendDiscordReply, extractChannelId, startDiscordBot, isDiscordBotRunning } from "./channels/discord.js";
 import { startWhatsapp, isWhatsappRunning } from "./channels/whatsapp.js";
 import { sendSlackReply, extractSlackChannelId, isSlackBotMessage, isSlackUrlVerification, isSlackMessageEvent, getSlackSigningSecret, verifySlackSignature } from "./channels/slack.js";
-import { loadChannelConfig, saveChannelConfig, getMaskedConfig, clearChannelConfigCache, migrateChannelSecrets } from "./channels/channelConfig.js";
+import { loadChannelConfig, saveChannelConfig, getMaskedConfig, clearChannelConfigCache, migrateChannelSecrets, realSecret } from "./channels/channelConfig.js";
 import { attachWebSocket } from "./channels/websocket.js";
+import { SeenIds } from "./channels/seenIds.js";
 import { loadHeartbeatConfig, startHeartbeat, getHeartbeatHealth, scheduleError, type HeartbeatController } from "./orchestrator/heartbeat.js";
 import { seedFromJson, listJobs, getJob, createJob, updateJob, deleteJob } from "./orchestrator/heartbeatStore.js";
 import { listSessions, loadSession, cleanExpiredSessions, searchSessions, setThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "./orchestrator/sessionStore.js";
@@ -36,7 +37,7 @@ import { getAllQuotas, getQuotaStatus } from "./security/quotaTracker.js";
 import { submitForApproval, approveSkill, rejectSkill, listApprovals, getApproval, isApprovalRequired } from "./security/approvalQueue.js";
 import { checkPairing, pairingMessage, approveByCode, approve as approvePairing, revoke as revokePairing, listPairings, type Channel as PairingChannel } from "./security/pairingGuard.js";
 import { assertCodeSafe } from "./security/astAnalyzer.js";
-import { upload, fileToAttachment, cleanExpiredUploads, UPLOADS_DIR } from "./uploads/uploadHandler.js";
+import { upload, uploadErrorHandler, MAX_FILES, fileToAttachment, cleanExpiredUploads, UPLOADS_DIR } from "./uploads/uploadHandler.js";
 import { createServer } from "http";
 import { getDb, closeDb } from "./db.js";
 import { loginAssets } from "./security/loginAssets.js";
@@ -537,13 +538,7 @@ app.delete("/api/skill-secrets", requireAuth, (req, res) => {
 });
 
 // Telegram re-sends an update until it gets a 2xx; each update_id is handled once.
-// Each id is remembered for 24 hours (Telegram stops retrying well before that).
-const processedTelegramUpdates = new Map<number, number>();
-const TELEGRAM_DEDUP_MS = 24 * 3_600_000;
-setInterval(() => {
-  const cutoff = Date.now() - TELEGRAM_DEDUP_MS;
-  for (const [id, seenAt] of processedTelegramUpdates) if (seenAt < cutoff) processedTelegramUpdates.delete(id);
-}, 600_000).unref();
+const telegramUpdates = new SeenIds();
 
 app.post('/webhook/telegram', rateLimit, async (req, res) => {
   let replyTo: string | number | undefined; // set once the sender is verified and paired
@@ -556,10 +551,7 @@ app.post('/webhook/telegram', rateLimit, async (req, res) => {
       return res.status(401).json({ ok: false, error: "invalid telegram secret" });
     }
     const updateId = Number(req.body?.update_id);
-    if (Number.isFinite(updateId)) {
-      if (processedTelegramUpdates.has(updateId)) return res.json({ ok: true, duplicate: true });
-      processedTelegramUpdates.set(updateId, Date.now());
-    }
+    if (Number.isFinite(updateId) && !telegramUpdates.isNew(updateId)) return res.json({ ok: true, duplicate: true });
     const chatId = extractChatId(req.body);
     const pairing = checkPairing("telegram", String(chatId || "unknown"));
     if (!pairing.approved) {
@@ -629,9 +621,9 @@ app.post('/webhook/discord', rateLimit, async (req, res) => {
 });
 
 // --- Slack webhook ---
-// Dedup set to handle Slack's retry behavior (3-second timeout)
-const processedSlackEvents = new Set<string>();
-setInterval(() => { processedSlackEvents.clear(); }, 300_000).unref();
+// Slack sends an event again when it gets no answer within 3 seconds, several
+// times over the next hour or so; each event is handled once.
+const slackEvents = new SeenIds();
 
 app.post('/webhook/slack', rateLimit, async (req, res) => {
   // URL verification challenge (Slack sends this during webhook setup)
@@ -663,10 +655,9 @@ app.post('/webhook/slack', rateLimit, async (req, res) => {
 
   // Deduplicate retries
   const eventId = req.body.event_id ?? req.body.event?.client_msg_id;
-  if (eventId && processedSlackEvents.has(eventId)) {
+  if (!slackEvents.isNew(eventId)) {
     return res.status(200).json({ ok: true });
   }
-  if (eventId) processedSlackEvents.add(eventId);
 
   let replyTo: string | undefined; // set once the sender is paired
   try {
@@ -761,13 +752,15 @@ app.get("/api/channels/config", requireAuth, (_req, res) => {
 });
 
 app.post("/api/channels/config", requireAuth, (req, res) => {
-  const { telegram, discord, slack } = req.body || {};
+  // A masked value ("****1234") sent back means "unchanged".
+  const given = (channel: string, field: string) => realSecret(req.body?.[channel]?.[field]).trim();
+  const slack = { botToken: given("slack", "botToken"), signingSecret: given("slack", "signingSecret") };
   try {
     // Load existing config, merge only non-empty values
     const existing = loadChannelConfig();
-    if (telegram?.botToken) existing.telegram = { botToken: telegram.botToken };
-    if (discord?.botToken) existing.discord = { botToken: discord.botToken };
-    if (slack?.botToken || slack?.signingSecret) {
+    if (given("telegram", "botToken")) existing.telegram = { botToken: given("telegram", "botToken") };
+    if (given("discord", "botToken")) existing.discord = { botToken: given("discord", "botToken") };
+    if (slack.botToken || slack.signingSecret) {
       existing.slack = {
         botToken: slack.botToken || existing.slack?.botToken || "",
         signingSecret: slack.signingSecret || existing.slack?.signingSecret || "",
@@ -815,7 +808,7 @@ app.post("/api/sessions/:id/thinking", requireAuth, (req, res) => {
 });
 
 // --- File Upload endpoints ---
-app.post("/api/upload", requireAuth, upload.array("files", 10), (req, res) => {
+app.post("/api/upload", requireAuth, upload.array("files", MAX_FILES), uploadErrorHandler, (req: express.Request, res: express.Response) => {
   const files = req.files as Express.Multer.File[];
   if (!files || files.length === 0) {
     return res.status(400).json({ ok: false, error: "No files uploaded" });

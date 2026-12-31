@@ -15,9 +15,11 @@ import { runAgentLoop } from "../orchestrator/agentLoop.js";
 import type { Message, SkillMeta } from "../types.js";
 import { checkPairing, pairingMessage } from "../security/pairingGuard.js";
 import { paths } from "../paths.js";
+import { SeenIds } from "./seenIds.js";
 
 const AUTH_DIR = paths.data("whatsapp-auth");
-const SELF_ECHO_GUARD = new Set<string>();
+/** WhatsApp can deliver a message again after a reconnect; each one is handled once. */
+const seenMessages = new SeenIds();
 
 let sock: any = null;
 let running = false;
@@ -89,9 +91,7 @@ export async function startWhatsapp(
         const jid: string = m.key.remoteJid;
         if (!jid) continue;
 
-        // Self-echo guard: don't process our own messages if they loop back.
         const msgId = m.key.id;
-        if (msgId && SELF_ECHO_GUARD.has(msgId)) continue;
 
         const text: string =
           m.message.conversation
@@ -100,6 +100,7 @@ export async function startWhatsapp(
           || m.message.videoMessage?.caption
           || "";
         if (!text.trim()) continue;
+        if (msgId && !seenMessages.isNew(`${jid}:${msgId}`)) continue;
 
         const pairing = checkPairing("whatsapp", jid);
         if (!pairing.approved) {

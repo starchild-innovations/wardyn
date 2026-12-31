@@ -22,8 +22,6 @@ interface WsIncoming {
 const WS_RATE_WINDOW_MS = 60_000;
 const WS_RATE_MAX = Number(process.env.WS_RATE_LIMIT) || 20; // messages per minute per key
 
-interface RateState { warned: boolean }
-
 function checkWsRate(key: string): boolean {
   return checkRateLimit("ws", key, WS_RATE_WINDOW_MS, WS_RATE_MAX);
 }
@@ -217,7 +215,6 @@ export function attachWebSocket(
     const isLoopbackPeer = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
     const forwarded = String(req.headers["x-forwarded-for"] || "").split(",").map(s => s.trim()).filter(Boolean);
     const rateKey = isLoopbackPeer && forwarded.length ? forwarded[forwarded.length - 1] : peer;
-    const rateState: RateState = { warned: false };
 
     // Per-connection abort controller — fires on socket close so any
     // in-flight agent loop spawned by this client stops promptly.
@@ -236,12 +233,8 @@ export function attachWebSocket(
     async function handleMessage(raw: RawData) {
       // Rate limit check
       if (!checkWsRate(rateKey)) {
-        if (!rateState.warned) {
-          sendJson(ws, { type: "error", error: "Rate limit exceeded. Max " + WS_RATE_MAX + " messages/minute." });
-          rateState.warned = true;
-          // Reset warning flag after window passes
-          setTimeout(() => { rateState.warned = false; }, WS_RATE_WINDOW_MS);
-        }
+        // Every refused message gets an answer: the chat page waits for one before it lets you send again.
+        sendJson(ws, { type: "error", error: "Rate limit exceeded. Max " + WS_RATE_MAX + " messages/minute." });
         return;
       }
 

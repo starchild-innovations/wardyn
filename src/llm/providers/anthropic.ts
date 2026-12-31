@@ -211,7 +211,7 @@ function parseResponse(data: any, model: string, renameMaps?: Map<string, Record
   // with no text; say so plainly instead of returning an empty reply. What came
   // before the refusal is not complete, so a tool call in it is not run.
   if (data.stop_reason === "refusal") {
-    return { tool_calls: null, text: "The model declined this request.", usage };
+    return { tool_calls: null, text: "The model declined this request.", declined: true, usage };
   }
 
   if (data.stop_reason === "max_tokens" || data.stop_reason === "model_context_window_exceeded") {

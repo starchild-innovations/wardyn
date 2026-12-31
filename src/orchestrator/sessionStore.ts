@@ -1,8 +1,13 @@
 import { getDb } from "../db.js";
 import { callLLM } from "../llm/router.js";
 import { encryptPayload, decryptPayload } from "../security/sessionEncryption.js";
+import { replayableTurns } from "./replyGuard.js";
 
 const MAX_MESSAGES = 40;
+/** At most this many messages go into one summary, so a long backlog cannot make a huge request. */
+const MAX_SUMMARIZED = 100;
+/** After a summary that failed, the next one is not tried before this. */
+const SUMMARY_RETRY_MS = 60_000;
 const MAX_SESSIONS = 200;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
@@ -160,10 +165,22 @@ export function appendToSession(session: Session, ...msgs: SessionMessage[]): vo
   session.messages.push(...msgs);
 }
 
+const summaryFailedAt = new Map<string, number>();
+
+/**
+ * Replace the older half of a long chat with a summary. The messages are
+ * removed only once there is a summary of them: when the model cannot be
+ * reached, declines, or sends an empty or cut-off reply, they all stay, and it
+ * is tried again on a later message.
+ */
 export async function compactIfNeeded(session: Session, apiKey: string): Promise<void> {
   if (session.messages.length <= MAX_MESSAGES) return;
+  if (Date.now() - (summaryFailedAt.get(session.id) ?? -Infinity) < SUMMARY_RETRY_MS) return;
 
-  const cutoff = Math.floor(session.messages.length / 2);
+  let cutoff = Math.min(Math.floor(session.messages.length / 2), MAX_SUMMARIZED);
+  // What is kept starts with a user message, not halfway through an exchange.
+  const nextUser = session.messages.findIndex((m, i) => i >= cutoff && m.role === "user");
+  if (nextUser > 0) cutoff = nextUser;
   const oldMessages = session.messages.slice(0, cutoff);
 
   const transcript = oldMessages
@@ -179,11 +196,30 @@ export async function compactIfNeeded(session: Session, apiKey: string): Promise
       ]
     }, apiKey);
 
-    session.summary = result.text ?? session.summary;
+    const summary = result.text?.trim();
+    if (!summary || result.truncated || result.declined) throw new Error("the model wrote no complete summary");
+    session.summary = summary;
     session.messages = session.messages.slice(cutoff);
-  } catch {
-    session.messages = session.messages.slice(cutoff);
+    summaryFailedAt.delete(session.id);
+  } catch (err: any) {
+    if (summaryFailedAt.size >= MAX_SESSIONS) summaryFailedAt.clear();
+    summaryFailedAt.set(session.id, Date.now());
+    console.warn(`[session] a long chat could not be summarized, so all its messages are kept: ${String(err?.message ?? err).split("\n")[0]}`);
   }
+}
+
+/**
+ * The turns of a chat to send to the model. A chat that could not be
+ * summarized keeps growing in storage; the model gets its newest messages
+ * only, and `omitted` says how many it does not see.
+ */
+export function turnsForModel(messages: SessionMessage[]): { turns: SessionMessage[]; omitted: number } {
+  const all = replayableTurns(messages);
+  if (all.length <= MAX_MESSAGES) return { turns: all, omitted: 0 };
+  let turns = all.slice(-MAX_MESSAGES);
+  const firstUser = turns.findIndex(m => m.role === "user");
+  if (firstUser > 0) turns = turns.slice(firstUser);
+  return { turns, omitted: all.length - turns.length };
 }
 
 export interface SessionSearchHit {

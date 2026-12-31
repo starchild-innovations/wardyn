@@ -15,7 +15,7 @@
   "main": "dist/electron/main.js",
   "scripts": {
     "dev": "ts-node --esm src/Gateway.ts",
-    "build": "tsc -p tsconfig.json && node scripts/postbuild.mjs",
+    "build": "node scripts/compile.mjs && node scripts/postbuild.mjs",
     "start": "node scripts/checkBuild.mjs && node dist/src/Gateway.js",
     "store-key": "npm run build && node dist/scripts/storeKey.js",
     "backup": "npx tsx scripts/backup.ts",

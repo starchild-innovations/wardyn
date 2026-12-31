@@ -42,14 +42,14 @@ npm run build
 npm start
 ```
 
-`npm start` runs the built files in `dist/`, which `git pull` does not change. If they are not from the source you have, it stops and tells you to run `npm run build`; `npm run doctor` checks the same. For Docker, build a new image and replace the container (see [Deploy](#deploy) for what is kept).
+`npm start` runs the built files in `dist/`, which `git pull` does not change. If they are not from the source you have, it stops and tells you to run `npm run build`; `npm run doctor` checks the same. A skill you built or imported is compiled along with the rest; if it has type errors, the build lists them and goes on. For Docker, build a new image and replace the container (see [Deploy](#deploy) for what is kept).
 
 ## Environment
 
 | Var | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `LLM_PROVIDER` | no | `openai` | `openai`, `anthropic` or `ollama`. A provider chosen in Settings (`config/provider.json`) takes priority. |
-| `ANTHROPIC_MODEL` / `OPENAI_MODEL` | no | `claude-sonnet-5-5` / `gpt-5.4` | Model for each provider. The Setup page's choice (`config/models.json`) takes priority. Claude 4.6 and later use adaptive thinking, which counts toward the reply's token limit. |
+| `ANTHROPIC_MODEL` / `OPENAI_MODEL` | no | `claude-sonnet-5-5` / `gpt-5.4` | Model for each provider. The Setup page's choice (`config/models.json`) takes priority. Claude 4.6 and later use adaptive thinking, which counts toward the reply's token limit. Claude Opus 5.6 (`claude-opus-5-6`) works only if your Anthropic organization keeps data for 30 days (or has Anthropic's approval for zero retention); otherwise Anthropic refuses the request. |
 | `OPENAI_IMAGE_MODEL` | no | `gpt-image-2.6-flare` | Model for the image skill. OpenAI retires image models about once a year; set a newer one here if images stop working. |
 | `ALLOW_UNSUPERVISED_SKILLS` | no | empty | `exec_skill`, `code_runner_skill` and `email_skill` run without an approval step, so the model is offered only the ones named here (comma-separated, or `all`). See **Important: code execution**. |
 | `LLM_FALLBACK_ORDER` | no | `openai,anthropic,ollama` | Providers tried when the chosen one fails. See **Model providers and fallback** below. |
@@ -296,6 +296,15 @@ while something answers on `PORT` (from the environment or `.env`, default
 3000) unless `--force`. It cannot see a server started on another port, so
 stop Wardyn before restoring.
 
+Before it writes anything, restore compares the backup with the checksums stored in it, and stops if a
+file is missing, changed or added. If you made the change yourself, add `--allow-changed`. This finds
+damage and careless edits; it does not prove who made the backup, because someone who can edit it can
+also rewrite its checksums.
+
+Of the skills, restore brings back the ones you built or imported. The ones that come with Wardyn stay
+as this version has them, so an old backup cannot undo a fix in them; it names those the backup has in
+another version.
+
 ## Incident response
 
 - Rotate `API_TOKEN` and `COOKIE_SECRET` → restart.
@@ -425,7 +434,11 @@ Features that matter for single-operator production use:
   event removed is stored, so the events that are left still verify. **Chats
   are deleted too:** a chat with no new message for 7 days is removed, and
   only the 200 most recently used are kept. This is checked every hour and
-  has no setting; copy out what you want to keep.
+  has no setting; copy out what you want to keep. **Long chats are shortened:**
+  when a chat passes 40 messages, the model writes a summary of the older half
+  and those messages are then deleted. If no summary could be made, nothing is
+  deleted: it is tried again on a later message, and until it works the model
+  sees only the newest 40 messages.
 - **Loop guard persistence** — per-session circuit-breaker state survives
   process restarts via the `loop_guard_state` table; stale rows (> 7 days)
   are dropped automatically.
@@ -508,7 +521,11 @@ approved Telegram or WhatsApp group, can use Wardyn there: every skill that is o
 wallet key is set. Approve a channel only if you would let everyone in it do that. Slack is the
 exception: each person in a channel is approved separately.
 
-Each of these chats has its own history. Up to v0.1.16 the Discord bot shared one history with the web
+**An approved chat can also read the other chats.** The bundled `session_bridge_skill` lists every stored
+chat, the web chat included, reads its messages and leaves notes in it, and the model can use it from any
+chat you approve. Do not approve a channel whose members should not see what you write elsewhere.
+
+Each of these chats has its own stored history. Up to v0.1.16 the Discord bot shared one history with the web
 chat; what was said there stays in the web chat's history.
 
 ## Channels — caveats
@@ -565,7 +582,9 @@ The audit log is a SHA-256 hash chain (`prev_hash` → `hash`), so an edited
 row, or a row removed from the start or the middle, is detectable via
 `GET /api/security/verify-chain`. Its `state` is `intact`, `tampered` or
 `start-unknown`. When old events are pruned, the hash of the last one is
-stored and the chain is checked from there. Wardyn v0.1.16 and earlier did not
+stored and the chain is checked from there. Events are checked in the order
+they were written, so setting the computer's clock back does not matter (up to
+v0.1.18 it made a sound log show as `tampered`). Wardyn v0.1.16 and earlier did not
 store it: a log they pruned shows `start-unknown` (what is left is consistent,
 but nothing says who removed the older events) until the next pruning.
 Someone who can write to the database could rebuild the whole chain, and
@@ -581,7 +600,7 @@ npm run doctor -- --reseed-audit
 ```
 
 Reseed rewrites every `prev_hash`/`hash` so future inserts continue from a
-valid head. **It destroys the historical attestation** for prior events —
+valid head. It can be run while Wardyn is running. **It destroys the historical attestation** for prior events —
 export the old log via `GET /api/security/export` first if you need it for
 forensics.
 
