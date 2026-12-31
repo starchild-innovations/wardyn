@@ -35,10 +35,12 @@ export interface LogEntry {
 
 /**
  * Scan recent sessions and return summaries for sessions active within the window.
+ * The runs of heartbeat and cron jobs (user "system") are left out: a job that
+ * read its own last report could take it for news and set itself off again.
  */
 function scanSessions(windowMs: number): SessionSummary[] {
   const rows = getDb()
-    .prepare("SELECT id FROM sessions WHERE updated_at > ? ORDER BY updated_at DESC LIMIT 50")
+    .prepare("SELECT id FROM sessions WHERE updated_at > ? AND user_id <> 'system' ORDER BY updated_at DESC LIMIT 50")
     .all(Date.now() - windowMs) as { id: string }[];
   const summaries: SessionSummary[] = [];
 

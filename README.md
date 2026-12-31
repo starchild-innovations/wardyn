@@ -130,7 +130,7 @@ The interval (`every 30m`, `every 24h`) counts from when the job is saved or War
 job set to 24 hours never runs if Wardyn restarts every day. For a fixed time of day, ask for a cron job in chat.
 
 A job in smart mode first sends the model a short summary of recent activity and asks whether
-there is anything to do. The summary holds your chats from the job's scan window (up to 200
+there is anything to do. The summary holds your chats, but not the runs of scheduled jobs, from the job's scan window (up to 200
 characters each of the last message and the last reply, and of the chat's summary) and recent tool errors.
 That check counts towards the hourly limit on model calls (`USER_QUOTA_LLM` in Settings), which all
 heartbeat and cron jobs share.

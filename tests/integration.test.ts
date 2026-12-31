@@ -830,6 +830,8 @@ async function run() {
         const quiet = await ctrl.triggerJob("r86-smart");
         assert.deepStrictEqual([quiet.skipped, quiet.reason], [true, "all quiet"]);
         assert.match(calls[0].messages[1].content, /r86-chat[\s\S]*where is my r86 invoice\?/);
+        // Not the runs of scheduled jobs, such as the one just above: a job must not set itself off.
+        assert.doesNotMatch(calls[0].messages[1].content, /heartbeat-r86-fixed/);
         assert.strictEqual(used(), before + 1);
         triage = { act: true, reason: "a question is open", prompt: "answer it" };
         before = used();
