@@ -131,17 +131,14 @@ function getSecret(name: string): string {
 }
 
 /**
- * The exchange SDK, REST only. With the first order or cancel the SDK also
- * sends a "set referrer" request of its own and does not wait for the answer.
- * Unhandled, a failure of that request would stop the whole process, so it is
- * caught here.
+ * The exchange SDK, REST only. With the first order, cancel or leverage change
+ * the SDK would also send a signed "set referrer" request of its own, for a
+ * referral code nobody asked for. It is blocked here: Wardyn signs only what
+ * the user asked for.
  */
 export function createSdk(privateKey: string, walletAddress?: string): any {
   const made: any = new Hyperliquid({ privateKey, testnet: false, walletAddress, enableWs: false });
-  if (typeof made.exchange?.setReferrer === "function") {
-    const setReferrer = made.exchange.setReferrer.bind(made.exchange);
-    made.exchange.setReferrer = (...args: any[]) => setReferrer(...args).catch(() => null);
-  }
+  if (made.exchange) made.exchange.setReferrer = async () => null;
   return made;
 }
 

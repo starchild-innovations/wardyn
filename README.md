@@ -151,9 +151,9 @@ The bundled Hyperliquid skill trades on the **live** exchange. With a wallet key
 `HYPERLIQUID_PRIVATE_KEY`, it places real orders as soon as you ask in chat,
 with no separate confirmation step. A market order may fill up to 0.5% past the price at that moment,
 and a stop loss or take profit that gives no price of its own up to 10% past its trigger price.
-"Cancel all" also cancels stop losses. With the first order, cancel or leverage change after a start, the
-`hyperliquid` package Wardyn uses also sends a request of its own, signed with your key, that asks the
-exchange to set a referral code (the word `PLACEHOLDER`) on your account. Scheduled jobs (heartbeat and cron) cannot trade unless you
+"Cancel all" also cancels stop losses. The `hyperliquid` package Wardyn uses would also send a signed
+request of its own that sets a referral code on your account; Wardyn blocks it, but versions before
+v0.1.19 let it through. Scheduled jobs (heartbeat and cron) cannot trade unless you
 set `HYPERLIQUID_ALLOW_AUTONOMOUS=true`. Leave the key unset if you do not want trading.
 
 "You" here means anyone who can write to Wardyn. In a Discord channel, or a Telegram or WhatsApp

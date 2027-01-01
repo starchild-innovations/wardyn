@@ -38,13 +38,12 @@ export interface StubExchange {
   sent: Sent[];
   /** Every request to the info endpoint. */
   asked: any[];
+  /** "Set referrer" requests that got out: there should never be one. */
   referrals: any[];
   /** The reply to a signed request: a value, an Error to throw, or a function of the action. */
   reply: any;
   /** Replies to info requests by type, over the ones built in. */
   info: Record<string, any>;
-  /** Make the "set referrer" request fail too. */
-  referrerFails: boolean;
 }
 
 const lost = () => Object.assign(new Error("socket hang up"), { request: {} });
@@ -52,7 +51,7 @@ const lost = () => Object.assign(new Error("socket hang up"), { request: {} });
 export function stubExchange(): StubExchange {
   const { perps, spot, mids } = exchangeData;
   const x: StubExchange = {
-    sdk: createSdk("0x" + "11".repeat(32)), sent: [], asked: [], referrals: [], reply: { status: "ok", response: { type: "default" } }, info: {}, referrerFails: false,
+    sdk: createSdk("0x" + "11".repeat(32)), sent: [], asked: [], referrals: [], reply: { status: "ok", response: { type: "default" } }, info: {},
   };
   const base: Record<string, any> = {
     meta: { universe: perps }, metaAndAssetCtxs: [{ universe: perps }, []],
@@ -68,7 +67,6 @@ export function stubExchange(): StubExchange {
     }
     if (body.action.type === "setReferrer") {
       x.referrals.push(body.action);
-      if (x.referrerFails) throw lost();
       return { status: "ok", response: { type: "default" } };
     }
     x.sent.push(body);

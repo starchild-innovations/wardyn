@@ -795,10 +795,9 @@ async function run() {
   });
 
   await test("a lost connection on the first order does not stop Wardyn", async () => {
-    // With its first order the SDK sends a "set referrer" request and does not
-    // wait for it; the failure of that request used to end the process.
+    // With its first order the SDK used to send a "set referrer" request and not
+    // wait for it; the failure of that request ended the process.
     const first = stubExchange();
-    first.referrerFails = true;
     first.reply = connectionLost();
     hl.__setSdkForTests(first.sdk, "0xstub");
     const loose: any[] = [];
@@ -807,11 +806,30 @@ async function run() {
     try {
       assert.match(JSON.parse(await hl.execute({ action: "place_order", symbol: "BTC", side: "buy", size: 1, price: 5 })).error, /not known whether/);
       await new Promise(ok => setTimeout(ok, 50));
-      assert.strictEqual(first.referrals.length, 1);
+      assert.strictEqual(first.referrals.length, 0);
       assert.deepStrictEqual(loose, []);
     } finally {
       process.off("unhandledRejection", note);
       hl.__setSdkForTests(ex.sdk, "0xstub");
+    }
+  });
+
+  await test("the exchange package's own referral request is never sent", async () => {
+    for (const input of [
+      { action: "place_order", symbol: "BTC", side: "buy", size: 1, price: 5 },
+      { action: "cancel_order", symbol: "BTC", order_id: "77" },
+      { action: "set_leverage", symbol: "BTC", leverage: 2 },
+    ]) {
+      const one = stubExchange();
+      hl.__setSdkForTests(one.sdk, "0xstub");
+      try {
+        await hl.execute(input);
+        await new Promise(ok => setTimeout(ok, 50));
+        assert.strictEqual(one.sent.length, 1, input.action);
+        assert.deepStrictEqual(one.referrals, [], input.action);
+      } finally {
+        hl.__setSdkForTests(ex.sdk, "0xstub");
+      }
     }
   });
 
